@@ -1476,6 +1476,9 @@ def test_sniffing_a_schema_that_moved_to_the_end_of_the_file() -> None:
     """A schema that outgrows page 1 moves its rows to new pages, anywhere in the file: here
     after 1.2 MB of data, as when an app update adds tables to a grown library."""
     con = sqlite3.connect(":memory:")
+    # newer SQLite versions (3.53) leave the old copy of a moved schema row in the unused part
+    # of page 1 unless freed space is zeroed; that copy would make the test pass trivially
+    con.execute("PRAGMA secure_delete = ON")
     con.execute("CREATE TABLE Filler (v)")
     con.executemany("INSERT INTO Filler VALUES (?)", (("f" * 1000,) for _ in range(1200)))
     con.executescript("""
