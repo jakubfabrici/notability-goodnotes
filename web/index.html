@@ -31,8 +31,10 @@
     <section class="card" id="step-file">
       <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-labelledby="drop-label">
         <!-- no accept filter: iOS greys out files whose extension it maps to no known type;
-             the page checks the extension itself -->
-        <input id="file" type="file" class="visually-hidden" data-i18n-aria="drop.label">
+             the page checks the extension itself.  Several files at once start a batch. -->
+        <input id="file" type="file" multiple class="visually-hidden" data-i18n-aria="drop.label">
+        <!-- a whole folder (desktop browsers; app.js hides the button on iOS / iPadOS) -->
+        <input id="folder" type="file" webkitdirectory multiple class="visually-hidden" data-i18n-aria="drop.folder">
         <span class="drop-icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" width="36" height="36" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
             <path d="M12 16V4m0 0-4 4m4-4 4 4"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/>
@@ -40,13 +42,47 @@
         </span>
         <span id="drop-label" class="drop-label" data-i18n="drop.label"></span>
         <span class="drop-hint" data-i18n="drop.hint"></span>
-        <button id="choose" type="button" class="btn btn-secondary" data-i18n="drop.choose"></button>
+        <span class="drop-buttons">
+          <button id="choose" type="button" class="btn btn-secondary" data-i18n="drop.choose"></button>
+          <button id="choose-folder" type="button" class="btn btn-secondary" data-i18n="drop.folder" hidden></button>
+        </span>
       </div>
+      <p id="ipad-hint" class="help muted ipad-hint" data-i18n="drop.ipad" hidden></p>
       <div id="file-info" class="file-info" hidden>
         <div class="file-name" id="file-name"></div>
         <div class="file-direction" id="file-direction"></div>
       </div>
       <p id="file-error" class="inline-error" hidden></p>
+
+      <!-- a batch: a ZIP archive of notes, a folder or several files (summary before converting) -->
+      <div id="batch" class="batch" hidden aria-live="polite">
+        <div class="file-name" id="batch-name"></div>
+        <p id="batch-status" class="batch-status"></p>
+        <p id="batch-formats" class="batch-formats" hidden></p>
+        <p id="batch-copy" class="help" hidden></p>
+        <label id="batch-pdf" class="check" hidden>
+          <input id="include-pdf" type="checkbox">
+          <span class="radio-body">
+            <span class="radio-title" id="include-pdf-label"></span>
+            <span class="help" data-i18n="batch.pdf.help"></span>
+          </span>
+        </label>
+        <p id="batch-skipped" class="help" hidden></p>
+        <ul id="batch-notes" class="batch-notes help" hidden></ul>
+        <p class="help muted" id="batch-notes-lang" data-i18n="result.warnings.lang" hidden></p>
+        <details id="batch-list" class="batch-list" hidden>
+          <summary id="batch-list-summary"></summary>
+          <ul id="batch-items" class="items"></ul>
+        </details>
+        <label id="batch-disk" class="check" hidden>
+          <input id="save-to-disk" type="checkbox">
+          <span class="radio-body">
+            <span class="radio-title" data-i18n="batch.disk"></span>
+            <span class="help" data-i18n="batch.disk.help"></span>
+          </span>
+        </label>
+        <p id="batch-large" class="help batch-large" role="note" hidden></p>
+      </div>
     </section>
 
     <!-- 2. options -->
@@ -132,6 +168,9 @@
       </div>
       <div id="progress-bytes" class="progress-bytes" hidden></div>
       <div class="bar" id="progress-bar" hidden><div class="bar-fill" id="progress-fill"></div></div>
+      <div class="progress-actions" id="progress-actions" hidden>
+        <button id="cancel" type="button" class="btn btn-ghost" data-i18n="batch.cancel"></button>
+      </div>
     </section>
 
     <!-- result -->
@@ -153,6 +192,32 @@
       <p id="warnings-lang" class="help muted" data-i18n="result.warnings.lang" hidden></p>
       <ul id="warnings" class="warnings"></ul>
       <p id="warnings-none" class="help muted" data-i18n="result.warnings.none" hidden></p>
+    </section>
+
+    <!-- result of a batch -->
+    <section id="batch-result" class="card result" hidden>
+      <h2 id="batch-result-heading"></h2>
+      <div class="result-file">
+        <span class="label" data-i18n="result.file"></span>
+        <strong id="batch-result-name" class="result-name"></strong>
+      </div>
+      <div class="result-buttons">
+        <a id="batch-download" class="btn btn-primary" href="#" download data-i18n="result.download"></a>
+        <button id="batch-share" type="button" class="btn btn-secondary" hidden data-i18n="result.share"></button>
+      </div>
+      <p id="batch-saved" class="help" hidden></p>
+      <p class="help muted" data-i18n="batch.result.hint"></p>
+      <table class="stats" id="batch-counts"><tbody></tbody></table>
+      <div id="batch-failed-box" hidden>
+        <h3 data-i18n="batch.result.failed"></h3>
+        <ul id="batch-failed" class="items"></ul>
+      </div>
+      <ul id="batch-result-notes" class="batch-notes help" hidden></ul>
+      <details id="batch-all" class="batch-list">
+        <summary id="batch-all-summary"></summary>
+        <p class="help muted" id="batch-warnings-lang" data-i18n="result.warnings.lang" hidden></p>
+        <ul id="batch-all-items" class="items"></ul>
+      </details>
     </section>
 
     <!-- error -->

@@ -86,8 +86,10 @@ gnnote/
   noteastic/reader.py    read_ntcbak(data: bytes) -> Document          (Noteastic .ntcbak, read only, experimental)
   formats.py             the format registry: id, name, extensions, content sniffer, reader / writer paths
   convert.py             detect_format, Options, ConvertResult, convert()
+  batch.py               a folder / ZIP archive of notes -> one streamed output ZIP (section 10)
+  browser.py             the browser worker's side of a batch: JSON in and out, JS read / chunk callbacks
   cli.py                 python -m gnnote
-  server.py              stdlib HTTP server: static web UI + POST /api/convert
+  server.py              stdlib HTTP server: static web UI + POST /api/convert, /api/batch, /api/classify
 web/                     browser UI (Pyodide): index.html app.js worker.js styles.css i18n.js
 scripts/build_web.py     builds dist/ (web/ + gnnote.zip [+ vendored pyodide])
 tests/                   pytest; tests/e2e/ Playwright (node) end-to-end
@@ -465,7 +467,94 @@ Their byte layouts, mappings and open questions are in their own notes:
 * Worker protocol: `{type:"init", pyodideBase, pyodideCdn, packageUrl}` → `{type:"ready"}`;
   `{type:"convert", name, buffer, options}` → `{type:"progress", stage, message}`* →
   `{type:"done", name, buffer, warnings, stats, sourceFormat, targetFormat}` |
-  `{type:"error", message, traceback}`.
+  `{type:"error", message, traceback}`.  Batches add `classify`, `inspect`, `batch`, `cancel`
+  and `release` (below; the full list is at the top of `web/worker.js`).
+* A single note larger than 768 MB (`BROWSER_NOTE_LIMIT`: the 4 GB WASM heap must hold the
+  note's bytes, its document and its output at once; below the 1 GB the CLI and the server take
+  in a batch) is refused before it is read, with a translated message pointing to `gnnote
+  convert`, which has no size limit (the local server is no way round it: `/api/convert` takes
+  300 MB). Every
+  read of a chosen file catches the browser's `NotReadableError` / `NotFoundError` (a cloud
+  placeholder of OneDrive, Google Drive or iCloud that is not on the device, a file moved or
+  changed after it was chosen, a folder dropped where the entries API is missing: a `File` of
+  size 0 without a type whose read fails) and shows a translated message saying what to do; the
+  browser's own text goes into the technical details.
+
+### 5.1 Batches in the web page
+
+* **Inputs.** The file input takes several files (`multiple`: what iPad Safari can do); a
+  "Choose folder" button opens an `<input webkitdirectory>` (hidden on iOS / iPadOS, where it
+  picks nothing useful; there a hint says how to compress a folder in the Files app); a drop
+  is inspected with `DataTransferItem.webkitGetAsEntry()` inside the drop event, and a dropped
+  folder is walked (`FileSystemDirectoryEntry` readers, at most 20 000 files and 32 levels,
+  files that cannot be opened counted in a note) instead of being read as a file. One file
+  keeps the single-file flow. A `.zip` whose name says nothing (`Notes.zip`, not
+  `X.cnote.zip`) is classified first (`gnnote.batch.classify_zip`): one note (a OneNote
+  notebook, a zipped package) keeps the single-file flow exactly as before, an archive of
+  notes becomes a batch. Several files, a folder or such an archive are a batch. The page's
+  language and then the browser's (`navigator.languages`) go with the input (the worker's
+  `Session` input JSON `languages`, the server's `lang` parameter): names a ZIP does not mark
+  as UTF-8 (Windows' "Compressed folder") prefer their code pages (section 10.1).
+* **Summary** before converting, from `gnnote.batch.inspect` in the worker: "Found 12 notes in
+  5 folders" (plural forms through `Intl.PluralRules`: `tn()` in `i18n.js` picks
+  `key.one/few/many/other`), the count per app, the notes already in the target format that
+  are copied, a "convert the PDF files too (N)" checkbox (off by default, as `gnnote batch`),
+  the other files skipped by extension, the planner's notes and a collapsible list of the items
+  with their output paths (at most 500 rows are drawn; the report in the ZIP has all). Changing
+  the target or the PDF checkbox plans again (names and small head reads; a compressed nested
+  archive is inflated once more). The planner's notes are English, and the Slovak and Ukrainian
+  pages say so under them. Notes adding up to more than 1.5 GB whose ZIP could only be kept in memory
+  (no "Save the ZIP straight to disk", or it is unticked) gets a warning with what to do
+  (tick it; on a browser without it, desktop Chrome or Edge, or `gnnote batch`). While a ZIP
+  waits for the engine to download (classification, the summary), the bytes downloaded so far
+  are shown.
+* **Converting.** "Converting 3 of 12: Biology/Lecture 1.goodnotes" with a bar. Cancel asks the
+  worker to stop after the current note: the ZIP is finished with what was done (the report
+  lists the rest as not processed). A second press ("Stop now") terminates the worker (a note
+  cannot be interrupted inside Python), discards the output and starts a new worker. The
+  target and its options are disabled while a batch runs (changing them would plan the
+  summary for another target). With the server engine the button reads "Stop (nothing is
+  saved)": the server sends the ZIP only when it is done, and it stops converting as soon as
+  the request is aborted.
+* **Result.** The counts (converted, copied unchanged, failed, not processed, files skipped),
+  the failed notes with a translated reason per failure code (`too_large`, `unreadable` -- for
+  a member of a ZIP: damaged or encrypted --, `invalid`, `budget`, `error`, `cancelled`) and the
+  converter's English detail, a collapsible list of every note with its warnings, and the
+  Download / Share buttons for `<folder or ZIP name> (<Target app>).zip`. Before a download
+  kept as `Blob` parts is offered, the page reads the last byte of every part and the ZIP's
+  end record back: when the browser could not keep the data (a private window's blob storage
+  is full) that read fails, and the page says so (`error.batch.blob`, with what to do) instead
+  of showing "Done" with a link whose download fails later.
+* **Size.** Nothing reads a whole archive. The page posts the `File` objects to the worker
+  (structured clone, no bytes copied); Python (`gnnote/browser.py`) reads them with
+  `FileReaderSync.readAsArrayBuffer(file.slice(start, end))` range reads through a
+  `RangeFile`, so `zipfile` reads the central directory and then one member at a time, and a
+  folder's files are read when their note is converted. The output ZIP leaves Python in 8 MB
+  chunks; the worker copies each straight out of the WASM heap into a `Blob` and posts the
+  `Blob`; the page keeps them as the parts of the download `Blob` (the browser's blob storage:
+  about the output's size in memory, see 10.7) or, with "Save the ZIP straight to disk" (the File System
+  Access API, Chromium desktop; checked by default above 1 GB of input), writes them to the
+  file the user picked while the batch runs. After every batch the worker closes the session
+  and drops its proxies; a full garbage collection runs after every large note.
+* **Worker protocol for batches.** `{type:"classify", id, file, name}` → `{type:"done", kind,
+  reads}`; `{type:"inspect", id, token, input, target, includePdf, maxItemBytes}` →
+  `{type:"done", summary, reads}`; `{type:"batch", id, token, input, options, includePdf,
+  maxItemBytes}` → `{type:"batch-start", total}`, `{type:"batch-progress", done, total, path,
+  status}`* and `{type:"chunk", blob, size}`* → `{type:"done", result, filename, reads}`;
+  `{type:"cancel", id}`; `{type:"release"}`; errors `{type:"error", code, message,
+  traceback}` with `code` `unreadable | invalid | budget | output | error`. `input` is
+  `{kind:"zip", name, file}` or `{kind:"files", name, files, paths}`; the worker keeps the
+  opened input for the `token` of the selection, so the summary and the batch read the central
+  directory once. `reads` (`{count, bytes, largest}`) counts the worker's range reads; the
+  page publishes it in `window.__gnnoteLastResult` for `tests/e2e/run.js --max-read`.
+* **Server engine.** `POST /api/batch` with the ZIP or the files (filename = relative path),
+  sent with `XMLHttpRequest` for an upload progress bar; the results come from the
+  `X-GnNote-Batch-*` headers. A `.zip` is classified with `POST /api/classify`, which receives
+  only the archive's first 64 KB and its tail from the central directory on (found by parsing
+  the end records in JavaScript), never the members. There is no planning call: the summary
+  counts the files by extension and says the server picks the notes out.
+* **Measured** (manual, not in CI; Chromium 158 headless, Linux, the page and the worker of
+  this section, `--pyodide-dir` local copy): see section 10.7.
 
 ## 6. Server, build, deployment
 
@@ -476,7 +565,14 @@ Their byte layouts, mappings and open questions are in their own notes:
   never writes a body (keep-alive clients would read it as the next response); idle sockets
   time out after 60 s; a multipart delimiter is only a line break + `--boundary` followed by
   a line break or `--` (RFC 2046), so payload bytes that merely start with the boundary are
-  data. No third-party dependencies.
+  data. `POST /api/batch` (section 10.6) spools its upload (default limit 8 GB,
+  `--max-batch-upload MB`) to a temporary file, finds the parts through an `mmap` of it
+  (`multipart_spans`, the same parser) and streams the output ZIP from a second temporary
+  file; `/api/health` adds `maxBatchUpload` and `"batch": true`. `POST /api/classify` (the
+  web page's server engine, section 5.1) answers `{"kind": "note" | "archive"}` for a ZIP from
+  its head (`head` part) and its tail (`tail` part from `tail_offset`, with `size` and `name`):
+  `classify_zip` reads through `SparseRead`, the bytes in between reading as zeros; bodies are
+  limited to 80 MB. No third-party dependencies.
 * `scripts/build_web.py [--vendor-pyodide] [--out dist]`: copies `web/`, zips `gnnote/` into
   `dist/gnnote.zip`, writes `dist/version.json`; with `--vendor-pyodide` downloads the five
   Pyodide files into `dist/pyodide/`.
@@ -509,7 +605,14 @@ Their byte layouts, mappings and open questions are in their own notes:
   colours exact) and with the oracle parsers; `.note` output structurally compared to the 10.4
   template (same key sets per class). Cross-format round trips in both directions.
 * End-to-end: `tests/e2e/run.js` serves `dist/`, uploads a sample, waits for the download,
-  checks the output with `python -m gnnote info`.
+  checks the output with `python -m gnnote info`. Batches: several `--input`s, `--folder DIR`
+  (the folder input), `--drop-folder DIR` (a drop with directory entries), a ZIP that must
+  take the batch flow (`--expect batch`) or stay single (`--expect single`), `--cancel`,
+  `--save-to-disk` (the save picker stubbed with the origin private file system),
+  `--remove-after-select NAME` + `--expect-error unreadable` (a file deleted after it was
+  chosen), `--max-read BYTES` (the read spy); the downloaded ZIP's members are listed and the
+  report and every output checked; `tests/e2e/check_batch.py` reads every note in it with
+  gnnote. `tests/test_browser.py` runs the worker's Python half under CPython.
 
 ## 8. Decisions log
 
@@ -522,6 +625,11 @@ Their byte layouts, mappings and open questions are in their own notes:
 | 5 | Shared multi-page PDF attachments in GoodNotes output | Matches the format's design (`#2.#5` page index); splitting needs a PDF page extractor |
 | 6 | Notability plain page = 612 × 803.25 pt | Notability's own PDF export size; keeps 1.3125 ratio |
 | 7 | Browser-first (Pyodide) with optional server | Runs on the iPad itself; no hosting needed; server only for speed on a homelab |
+| 8 | Batches read archives through a seekable file object, one member at a time, and write the output ZIP forward-only | The owner's notes archive is 2.9 GB: more than a browser can hold in one `ArrayBuffer` (Chromium raises `NotReadableError` above ~2 GB) |
+| 9 | A folder that is one note (package) is one batch item, zipped the way the single-file path takes it | The readers stay the only parsers; a CollaNote `.cnote` folder or a OneNote notebook folder converts exactly as its ZIP does |
+| 10 | Notes already in the target format are copied unchanged into a batch's output | The output ZIP then holds all of the user's notes, not only the converted ones |
+| 11 | The web page hands `File` objects to the worker and reads them with `FileReaderSync` range reads; the output leaves Python as `Blob` chunks | `File.arrayBuffer()` fails above ~2 GB in Chromium, and a 2.9 GB archive must not need 2.9 GB of memory; `Blob` parts live in the browser's blob storage, not a JS heap |
+| 12 | One note above 768 MB is refused in the browser with a pointer to `gnnote convert` | The WASM heap is 4 GB: the input, the model and the output of one note must fit at once; `gnnote convert` has no limit (`gnnote batch` and the server stop at 1 GB) |
 
 ## 9. PDF (`gnnote/pdf/`)
 
@@ -603,3 +711,444 @@ server parameter `pdf_ink`.
 | P5 | `batch` converts PDFs only with `--include-pdf` | PDF exports sit next to their notebooks; both would map to the same output name |
 | P6 | Helvetica for cp1252 text, else an embedded 155 KB DejaVu subset | No embedding in the common case; Slovak (carons) and Cyrillic still searchable and copyable |
 | P7 | No vectorisation of page content | Flattened ink cannot be told apart from the page reliably; it stays background |
+
+## 10. Batch conversion (`gnnote/batch.py`)
+
+A folder or a ZIP archive of notes in folders, any depth, converted into **one output ZIP**.
+Standard library only, Pyodide-safe; the CLI (`gnnote batch`), the server (`POST
+/api/batch`) and the browser worker use the same module. **Nothing needs the whole input or
+the whole output in memory**: an archive is read through a seekable file object (its central
+directory, then one member at a time), the output ZIP is written forward-only, and the memory
+a batch needs is about its largest single note.
+
+### 10.1 Sources
+
+| Class | Input | Reads |
+|---|---|---|
+| `ZipSource(file, name="", limits=None, name_encodings=(), guess_names=True)` | a seekable binary file object (`bytes` wrapped in `BytesIO`) | the end records and the central directory once, then members on request; `BatchError` (a `ValueError`) when unreadable, `BudgetError` when over a budget |
+| `FileListSource(files, name="", limits=None, name_encodings=(), guess_names=True)` | `(relative_path, size, read)` with `read(start, end) -> bytes-like` (a Pyodide `JsProxy` of an `ArrayBuffer` is fine: its `to_bytes()` is used); `bytes` may replace `read`, and `(relative_path, bytes)` the triple | a file whole when it is converted, its first 64 KB when its extension says nothing |
+| `DirectorySource(root, recursive=True, exclude=(), limits=None, name_encodings=(), guess_names=True)` | a directory on disk (the CLI); `recursive=False`: top-level files and top-level package folders | as above, through `open()` |
+
+A ZIP inside the input that is expanded as a folder is a `NestedZip` (a `ZipSource` whose
+file is a `FileWindow` of its parent when it is stored, else a temporary file it was inflated
+into). It is open only while it is planned and while its notes are converted (`release()` /
+`reopen()`), so a batch holds one nested archive (with its parent) at a time, never all of
+them.
+
+`RangeFile(size, read_range)` turns `read_range(start, end)` into a seekable file for
+`ZipSource` (small header reads come from one cached 64 KB block); `FileWindow(base, start,
+length)` is a slice of a seekable file (a stored ZIP inside a ZIP, a part of a spooled
+upload). Paths are cleaned on the way in (`\` -> `/`, empty / `.` / `..` components and a
+drive letter dropped).
+
+**Names in a ZIP.** A name marked UTF-8 (flag bit 11) is UTF-8. Otherwise the name of
+Info-ZIP's Unicode Path extra field (0x7075, when its CRC-32 matches the raw name) is used --
+read by `gnnote.batch` itself, as `zipfile` reads it only from Python 3.12 on --, then a
+plain ASCII name, then a name that is valid UTF-8 (macOS and many tools write UTF-8 without
+the flag). What is left is in the code page of the tool that wrote the archive, which the
+archive does not record: Windows Explorer's "Compressed (zipped) folder" writes the system's
+OEM code page (852 on a Slovak, Czech, Polish or Hungarian Windows; 866 on a Ukrainian or
+Russian one; 437 / 850 in the West), so reading them as cp437, as `zipfile` does, turned
+`Prednáška č. 1` into `Prednáτka ƒ. 1`. `guess_name_encoding(raw_names, preferred=())` picks
+one code page for the whole archive among `preferred` and `NAME_ENCODINGS` (cp437, cp850,
+cp852, cp866, cp1125): the one whose reading of the distinct non-ASCII name parts looks most
+like names. The weighing runs character by character in Python, so its text is bounded, not
+only its count: at most 1 000 parts, 64 KB in all, each at most 255 bytes (no file system
+holds a longer name; longer parts are not weighed, and a member name longer than
+`Limits.max_path`, which the planner leaves out, is read in the chosen code page
+unweighed). A hostile central directory of long names (1 000 names of 60 000 bytes, 60 MB)
+is read about as fast as without the guess (2 s, most of it `zipfile`'s own parsing; it
+took 78 s, and minutes in the browser, when every name was weighed). Its cost
+(`_weigh_name`) counts symbols (box drawing, maths, currency), odd letters (`ƒ`, `ª`, `µ`, `ÿ`, `ı`, `þ`, `ð`, `ў`, ...), capitals inside a word
+next to a small letter (`SeĄor`), letters of another alphabet than the rest of their word
+(`Prednáτka`, `Poznаmky` with a Cyrillic `а`) and Latin words of four letters or more that
+are mostly accented (Cyrillic read in a Latin code page). A tie goes to `preferred` in
+order: the user's languages (`name_encodings("sk", "uk-UA", "en_GB.UTF-8")` gives the OEM
+code page Windows uses for each: `cp852`; `cp866`, `cp1125`; `cp850`). One name alone can
+be ambiguous (`Ľubica` in 852 reads as `òubica` in 437): the archive's other names, and then
+the language, settle it. A part (a folder or file name) the archive's code page reads with
+two alphabets in one word is read in another code page when that reads it plainly (the
+rescued parts choose theirs together): parts another tool added. The choice is made per
+distinct part, so a folder's name is the same in every path; it weighs at most 1 MB of parts
+in all (every code page tried counting), and past that the rest are read in the archive's
+code page as they are. `ZipSource.names_read_as` lists the code pages used (the archive's
+first) and the plan notes them (`Notes.zip: file names not marked as UTF-8 were read in code
+page 852 (Central European)`). With
+`guess_names=False` the first of `name_encodings` is used as it is (`gnnote batch
+--name-encoding`). A nested archive takes its parent's settings and guesses its own code
+page. The callers pass the user's languages: the CLI this computer's (`GetOEMCP()` on
+Windows, else `LC_ALL` / `LC_CTYPE` / `LANG`, then `LANGUAGE`), the web page its own language
+and then the browser's (`navigator.languages`; the worker's `Session` input and the server's
+`lang` parameter), the server the `lang` parameter and then `Accept-Language`.
+
+**Names on disk that are not UTF-8.** Such an archive unpacked by Info-ZIP `unzip` (Debian's)
+keeps the DOS code page bytes as the names of its folders and files, and Python reads them
+with surrogate escapes (`os.fsdecode`: `\udce6kola` for the byte 0xE6). `DirectorySource`
+keeps its paths so: they are the file system's own names. `Source.text(path)` gives the text
+any output can hold: the `DirectorySource` reads the bytes of all such names in one code page
+chosen as for an archive (same guess, same bounds, `name_encodings` / `guess_names`, the
+code pages in `names_read_as`); other sources replace a lone surrogate with U+FFFD. Output
+paths are made from the input's names by `Plan.named()`: with `plan_batch(...,
+raw_names=True)` -- outputs written to that file system by a `DirectoryWriter` (`gnnote
+batch DIR -r` in place, `-r -o OUTDIR`), always in place -- the names stay as they are on
+disk, folders and the stem of a converted note's name, as `gnnote batch DIR` always kept
+them (a second run in place finds its outputs and changes nothing); into a ZIP (`--zip`)
+they become text (`Škola/Fyzika/Úlohy č. 2.note`), and the plan notes the code page
+(`unz: file names that are not UTF-8 were read in code page 852 (Central European)`). A
+note's title and the member names of a package folder zipped in memory are always text.
+The report and the CLI show the source's names through `display()`, a byte that is not
+UTF-8 as `\xe6` (as `ls -b` shows it), so a line can always be written; `_shorten` measures
+such a name by its bytes on disk, and `ZipStreamWriter` never fails on a member name.
+
+### 10.2 Classification and planning
+
+`classify_zip(file, name=None, limits=None) -> "note" | "archive"` decides between the
+single-file path and a batch, from the end of the file, the central directory and 4 KB at its
+start: a `name` with a note format's own extension (`.goodnotes`, `.flex`, `.rmdoc`, ...) is a
+note without reading; otherwise it is a note when a registered sniffer claims the member names
+**and** the planner, from the names alone, finds at most one item. Not a readable ZIP:
+`"note"` (the single-file path reports why); over a budget: `"archive"` (the batch reports
+it). Every ZIP-based note sample classifies as a note by name and by content
+(`tests/test_batch.py`).
+
+`plan_batch(source, target=None, include_pdf=False, limits=None, copy_target=True,
+recursive=True, in_place=False, raw_names=False) -> Plan` groups the relative paths into
+items (`Item`: `path`, `kind` `file | package | zip | archive`, `format`, `action` `convert |
+copy`, `size`, `output`). The paths are first built into a tree of folders (a trie of path
+components, so no folder path is spelt out per file: a hostile archive of deep unique paths
+stays linear);
+paths in more than `Limits.max_folder_depth` folders and files in folders beyond
+`Limits.max_folders` are skipped with a note. Then:
+
+* **junk** is ignored (counted in `Plan.ignored`): `__MACOSX/`, `._*`, `.DS_Store`,
+  `Thumbs.db`, `desktop.ini`, `.git/`, `.Trashes/`, `$RECYCLE.BIN/` ...;
+* **package folders** become one item, the topmost one claiming everything below it, zipped
+  in memory for the reader (`zip_package`, also behind `cli.read_input`):
+
+  | Folder | Format | Zipped with the folder name in front |
+  |---|---|---|
+  | named `X.cnote`, or holding `note without pdf.cnote` / `basenote.cdat` / `manifest.cnm` / `N.cpage` | CollaNote | yes |
+  | holding `note.note` and `pageIdInfo.dat` or `end_tag.bin` | Samsung Notes | yes |
+  | holding a `.onetoc2` (section groups and the recycle bin below it), or `.one` sections next to a `OneNote_RecycleBin/` folder (the TOC lost: it is often the dotfile `.onetoc2`, which tools that leave out hidden files drop) | OneNote | yes |
+  | holding `Session.plist` | Notability | yes |
+  | holding `schema.pb` or `index.notes.pb` | GoodNotes | no |
+  | holding `info` + `pages.index`, or `documents.list` | Flexcil | no |
+  | holding `rel.json` and `index.bdom` or `pages/` | MyScript Notes | no |
+  | holding `content.xml` and `mimetype` or `META-INF/` | Xournal++ | no |
+  | holding `X.content` and `X.metadata` or `X/` | reMarkable | no |
+  | holding `noteastic.db` | Noteastic | no |
+
+  A package at the root of a ZIP means the ZIP itself is the note (`kind="archive"`: the
+  archive's own bytes are converted). A `OneNote_RecycleBin/` folder (it holds a `.onetoc2`
+  of its own) is never a package: inside a notebook folder it is part of it (the reader
+  leaves the deleted pages out, with a warning); with no notebook around it, it is ignored.
+* every other **file** is an item when its extension is a readable input extension; `.svg`
+  and `.rm` (shared with ordinary SVG and RealMedia files) only when the format's sniffer
+  claims their first 64 KB; files with another extension (except a list of known non-note
+  extensions such as images, office documents, media) when a non-ZIP sniffer claims their
+  first 64 KB (at most `Limits.max_sniffs` such reads);
+* **PDF** files are items only with `include_pdf` (`Plan.pdf_skipped` counts the others);
+* a nested **`.zip`** is one item (`kind="zip"`) when it is a single note by the rule above
+  (also one level deeper than archives are expanded), else it is expanded as the folder
+  `name/` (its own packages, its own nested archives), at most `Limits.max_depth` (2) levels
+  (not at all with `recursive=False`); a stored nested archive is read in place through a
+  `FileWindow`, a compressed one is inflated into a `SpooledTemporaryFile` first (after the
+  `max_nested_bytes`, ratio and total budgets; on disk above 64 MB in CPython, in memory
+  under Pyodide). Each is released as soon as it is planned. The files the input and all the
+  nested archives list count together against `max_members`, and a member whose data another
+  nested archive already is (one stored ZIP listed under several names) is not opened again;
+* an item already in the target **format** is copied (`action="copy"`); everything else is
+  **skipped** and counted by extension (`Plan.skipped`, `""` = no extension).
+
+`in_place=True` plans a run whose outputs go next to its inputs (`gnnote batch DIR -r`):
+files already in the target format are left out (`Plan.present`), every file there is
+reserved before outputs are named (an output never takes an existing file's name), and a
+note whose output name a file already has is not converted (`Plan.existing`, with one note
+giving an example): a second run over the same folder changes nothing, and nothing is ever
+overwritten (the CLI's `DirectoryWriter(overwrite=False)` refuses to as well). The folders
+that are there keep their names as they are on disk (`_Names(folders)`: the outputs land in
+the inputs' own folders even when a name is NFD, as copied from a Mac, or holds a `:` or a
+trailing dot that `safe_path` would change); the rest of a path (a nested archive's folders,
+the new file name) is sanitised, and names are compared NFC-normalised and case-folded.
+
+Items are sorted by path (case-folded), except that the notes of one nested archive stay
+together (it sorts as its folder, `Backup/` for `Backup.zip`, so it is opened once while
+converting even when a real folder of the same name holds notes too); a ZIP whose sections
+have no `.onetoc2` and no recycle bin is one item per section. Output paths are claimed
+**copies first** (they keep their names), then conversions,
+with `gnnote-report.txt` reserved: the relative folder plus `output_filename` (an unknown
+"extension" such as `Notes v1.2` is kept: `Notes v1.2.note`); a taken path (compared
+case-insensitively) becomes `name (2).ext`; a folder whose name a file has becomes
+`folder (2)`. The names are kept as a tree of folders and the next number to try is
+remembered per name, so a claim costs the same however many files share a name (20 000
+members called `a.goodnotes` plan in well under a second). Every output path goes through
+`safe_path`: `/`-separated, no absolute path, no `..`, no drive letter, no control
+characters, no line or paragraph separators, no bidirectional embedding, override, isolate or
+mark characters (`Lec\u202eeton` would display reversed), `<>:"|?*` -> `_`, Windows device
+names prefixed with `_`, NFC, at most 200 UTF-8 bytes per component.
+
+`inspect(source, target=None, include_pdf=False, ...) -> dict` is `plan_batch(...).to_dict()`
+(and closes the plan), the summary shown before converting:
+
+```json
+{"source": "Notes.zip", "sourceKind": "archive", "target": "notability", "includePdf": false,
+ "items": [{"path": "Notes/Bio/Lecture 1.goodnotes", "kind": "file", "format": "goodnotes",
+            "formatName": "GoodNotes", "action": "convert", "size": 5320353,
+            "output": "Notes/Bio/Lecture 1.note"}, ...],
+ "itemCount": 12, "counts": {"goodnotes": 7, "notability": 3, "onenote": 2},
+ "formats": {"goodnotes": "GoodNotes", ...}, "actions": {"convert": 9, "copy": 3},
+ "folders": 5, "totalBytes": 123456789, "skipped": {".pdf": 4, ".txt": 1},
+ "skippedFiles": 5, "pdfSkipped": 4, "ignored": 3, "truncated": 0, "present": 0, "existing": 0,
+ "notes": []}
+```
+
+### 10.3 Converting
+
+`BatchJob(source, options, sink, include_pdf=False, progress=None, limits=None, writer=None,
+plan=None, report=True, in_place=False, recursive=True)` converts one item per `step()`. The
+notes of a nested archive are converted together: the archive is opened again before its
+first note (a compressed one inflated again, counted against the total budget) and released
+after its last; one that cannot be opened again (the file changed) fails its notes with the
+same message, tried once:
+
+* `step() -> ItemResult | None` (`None` when no item is left); `done` / `total`;
+* `finish(cancelled=False) -> BatchResult` records the items not done (status `skipped`,
+  code `cancelled`), writes `gnnote-report.txt` last and closes the ZIP; idempotent; the
+  output is a valid ZIP whenever `finish` ran;
+* `progress(done, total, path, status)` is called before an item (`converting` / `copying`)
+  and after it (its final status);
+* `Options.title` is ignored (each note keeps its own name); `options.target=None` sends every
+  note to its own default target and copies nothing.
+
+`convert_batch(source, options, sink, include_pdf=False, progress=None, should_stop=None,
+limits=None, ...)` runs a job to the end (`should_stop()` is asked before each item) and returns
+the `BatchResult`; `convert_batch_bytes(data, name, options, ...) -> (bytes, BatchResult)` is
+the small-input convenience (tests).
+
+Per item: the bytes are read (a package zipped), the format is detected from the content
+(`detect_format`; the plan's guess may have come from the extension): already the target
+format -> copied under the target extension; else `convert()`. Copies are never parsed. A
+copy that fits `max_item_bytes` is read whole first (an archive member's CRC is checked, so a
+damaged one fails and leaves nothing in the output); a larger one is streamed, opened before
+its header is written: from a ZIP stored with the CRC the archive declares (a CRC error that
+shows only at its end: copied as it is, with a warning); from a folder after a CRC pass over
+the file (crc32 is about 40 times faster than deflating), stored with exact headers too (a
+file that changes between the two passes fails as `unreadable`). A note over `max_item_bytes`
+fails with a message pointing to `gnnote convert`, which converts one note of any size.
+Everything an item raises becomes its record:
+
+`ItemResult`: `path`, `kind`, `format`, `status` (`converted | copied | failed | skipped`),
+`output`, `target`, `size`, `stats` (pages, strokes, images, texts, pdfs), `warnings`,
+`error`, `code` (`too_large` over `max_item_bytes` or out of memory, `unreadable` a file or
+member that cannot be read -- a browser's `NotReadableError` included --, `invalid` not a
+supported or a damaged note, `budget` a ZIP-bomb guard, `error` anything else, `cancelled`).
+`to_dict()` gives the same in camelCase (`formatName`, `targetFormat`). Only a failing
+**output** stops a batch: `ZipStreamWriter` turns any error of the sink into `OutputError`
+(an `OSError`), which `step()` lets through instead of writing on into a broken ZIP.
+
+`BatchResult`: `items`, `skipped`, `ignored`, `notes`, `cancelled`, `report` (the text of
+`gnnote-report.txt`), `totals` (`items`, `converted`, `copied`, `failed`, `notProcessed`,
+`skippedFiles`, `ignored`), `to_dict()`.
+
+`gnnote-report.txt` (English, UTF-8): the version, source, target, options and PDF policy;
+one line per item (`converted  path -> output  (N pages, N strokes, ...)`, `copied`,
+`FAILED     path: why`, `not done   path: ...`) with its warnings indented below; the
+skipped files counted by extension, the ignored system files, the budget notes; `Totals: ...`.
+Names come from the archive, so every line goes through `display()`: control characters, DEL,
+the C1 range, line and paragraph separators and the bidirectional controls are shown as
+`\x1b` / `\u202e` escapes; a member name cannot forge a report line or, printed by `gnnote
+batch`, send terminal escape sequences. A byte of a name on disk that is not UTF-8 is shown
+as `\xe6` (section 10.1).
+
+### 10.4 Output
+
+`ZipStreamWriter(sink)` writes to anything with `write()` (non-seekable is fine; `flush()`
+is called at the end when present). A write interrupted by anything but an error of the sink
+(`KeyboardInterrupt`) leaves the writer's position unknown: it is read again from a seekable
+sink (`tell()`) before the next write, and with a sink that cannot tell, the writer raises
+`OutputError` rather than write offsets that may be wrong (the member being written is left
+unlisted). Members known in memory get exact local headers (CRC and
+sizes, no data descriptor); notes are stored (their formats are compressed already), other
+files (the report, `.excalidraw`, ...) deflated when that helps. Timestamps are fixed
+(1980-01-01), permissions 0644 (Unix), names UTF-8 (flag 11). ZIP64 fields are written for
+sizes or offsets above 2^31 - 1 (zipfile's own limit) and the ZIP64 end record above 65534
+members. The archive is byte-for-byte the same on every run as far as the writers are (the
+Xournal++, Write and PDF writers are deterministic; the others stamp times or random ids into
+their notes, never into the archive around them). `DirectoryWriter(root, overwrite=True,
+protect=())` writes the same paths as files under `root`, refusing any that would resolve
+outside it. Leading folders that are there under `root` are used as they are, the rest is
+sanitised. Each file is written to a temporary `.gnnote-<random>.part` in its folder and
+named only when complete (`os.replace`; with `overwrite=False`, as in place, `os.link`,
+which never replaces a file -- where the file system has no hard links, `os.rename` on
+Windows, which never replaces a file there either, and elsewhere the name is taken by
+creating the file empty, `O_EXCL`, and then replaced; an interrupt at any point of that
+removes the empty file again), so a write that fails half-way (a full disk, `EFBIG`, Ctrl-C)
+leaves nothing under the output's name and a rerun converts the note. A file that is already there fails the item with `overwrite=False`, as does, always,
+one that is one of the `protect` files (the run's inputs, compared by device and inode).
+A streamed copy whose length is not the size listed fails too. Temporary files a killed run
+left behind are junk to the planner.
+
+`ChunkSink(write_chunk, chunk_size=8 MB)` hands the output on in chunks (`flush()` / `close()`
+hand on the rest). `batch_filename(name, target)` is the download name: `Notes (Notability).zip`
+(`(converted)` without a target).
+
+### 10.5 Budgets (`Limits`)
+
+| Field | Default | Exceeded |
+|---|---|---|
+| `max_members` | 200 000 | files a central directory (counted record by record, not trusted from the end record) or a folder may list: `BudgetError` before anything is read; a central directory above 64 MB too. The input and every nested archive opened count together: a nested archive past it is not opened (note) |
+| `max_items` | 20 000 | notes beyond it are left out, with a plan note |
+| `max_item_bytes` | 1 GB | one note (a package: all its files) read into memory: the item fails with `too_large`, the message pointing to `gnnote convert` (the browser passes 768 MB) |
+| `max_ratio` | 1 000 | an archive member over 1 MB declaring more than ratio x its compressed size: `budget` |
+| `max_total_bytes` | max(8 GB, 20 x the archive) | bytes all archive members may inflate to: later items fail with `budget` |
+| `max_nested_bytes` | none | a compressed nested ZIP inflating to more is not opened (note pointing to `gnnote batch`); the browser sets its note limit, as its temporary files are in memory |
+| `max_depth` | 2 | nested archives deeper than that are not expanded (note); one level deeper a ZIP that is one note is still an item |
+| `max_path` | 1 024 | longer member paths are skipped (note) |
+| `max_folder_depth` | 64 | paths in more folders are skipped (note) |
+| `max_folders` | 100 000 | distinct folders of the input and its nested archives; files in further ones are skipped (note) |
+| `max_sniffs` | 5 000 | head reads of files whose extension says nothing (note) |
+
+Each package member still goes through the readers' own budgets (256 MB per member, 1 GB per
+container, `readutil`). Hostile archives are covered in `tests/test_batch.py` (bombs through
+LZMA, understated end records, oversized directories, hostile names, nesting, deep unique
+paths, one stored archive listed under many names, 20 000 identical names).
+
+### 10.6 Callers
+
+* **CLI** (`gnnote batch DIR_OR_ZIP [-r] [--zip OUT.zip | -o OUTDIR] ...`): a directory
+  without `-r` / `--zip` keeps the old behaviour (top level, outputs next to the inputs or in
+  `-o`, files of the target format left alone), its outputs written by
+  `DirectoryWriter.put` (a temporary name, a symbolic link at the output name never written
+  through); next to the inputs it overwrites nothing either -- a note whose output name is
+  taken, by another input (`X.goodnotes` beside `X.note`) or an earlier run, is reported
+  (`skip`) and not converted -- and `-o OUTDIR` never replaces an input. `-r` walks sub-folders (mirrored into `-o`, or
+  next to each input: then it is `in_place` -- nothing is copied, no report is written, no
+  file is ever overwritten and a note whose output is already there is not converted again,
+  so a second run changes nothing; `-o` naming the input folder itself, `DIR -r -o DIR`, is
+  the same run). With `-o OUTDIR` the writer protects the inputs: an output that would
+  replace one of them (OUTDIR holding the input folder) fails instead. `--zip` writes one ZIP
+  (`OUT.zip.part` renamed when complete; when the rename fails -- the previous `OUT.zip` open
+  in another program on Windows -- the complete `.part` is kept and its path printed). An
+  output that cannot be written (`--zip` naming a folder, `-o` naming a file, a file where a
+  parent folder should be) is refused before anything is read. Invalid options (`--simplify
+  -5`, a `--name-encoding` that is no code page of file names: `rot13`, `utf-16`, EBCDIC,
+  `idna`, which refuses the `replace` names are read with, `utf-7`, which reads `+` as the
+  start of base64; see `name_code_page()`) are a usage error (exit 2). A ZIP
+  input is always walked recursively into `--zip` (default `<name> (<Target app>).zip` next
+  to it) or `-o OUTDIR`. One line per note (`ok` / `copy` / `FAIL`), warnings on stderr, the
+  totals; exit 1 when a note failed. Ctrl-C finishes the note being converted and then the
+  output with the notes done so far: the CLI's SIGINT handler only sets a flag that the loop
+  reads between notes, so an interrupt never lands inside a write (`KeyboardInterrupt` raised
+  right after a write returned, before `ZipStreamWriter` counted the bytes, used to leave the
+  central directory with wrong offsets). A second Ctrl-C stops at once with exit status 130:
+  the `.part` ZIP is removed (into a folder, the notes done so far stay); the flag is also
+  read after each note, as Python drops an exception raised inside a `__del__`.
+  Names from the archive (and the extensions of skipped files on the totals line, the
+  title and warnings `info` prints, and the warnings and errors of `convert` and `info`,
+  which quote member names) are printed through `display()` (no terminal escapes, no
+  forged lines). A reader of stdout that goes away (`| head`, quitting `less`) does not stop
+  the batch: stdout is pointed at `os.devnull` and the output is completed; so does any other
+  error writing the listing (stdout on a full disk; a closed pipe on Windows is `EINVAL`).
+  With no stdout or stderr at all (`None`: `pythonw.exe`, a closed descriptor `>&-`)
+  every command runs, printing nothing there. Names not
+  marked as UTF-8 prefer this computer's code page (section 10.1); `--name-encoding
+  CODEPAGE` reads them in that code page without guessing. Names of DIR that are not UTF-8
+  (an Explorer ZIP unpacked by `unzip`) are kept as they are on disk by `-r` and `-r -o
+  OUTDIR`, and read as text in that code page for `--zip` (section 10.1).
+* **Server** (`POST /api/batch`): one file part ending in `.zip` -> `ZipSource` over a
+  `FileWindow` of the spooled upload; otherwise every file part is a file of a
+  `FileListSource` (its filename the relative path). Parameters as `/api/convert` plus
+  `include_pdf`, `name` and `lang` (language tags for the code page of names, section 10.1;
+  `Accept-Language` after them); the response is `application/zip` with `X-GnNote-Batch-Totals`
+  (the totals) and `X-GnNote-Batch-Items` (`[{path, status, output, format, targetFormat,
+  code, error, warnings: count}]`, truncated with a final string past 60 000 characters);
+  an upload that cannot be stored (a full disk) is a JSON 507, one that stalls (the handler's
+  60 s timeout) a 408. The parts are counted while the body is parsed: more than
+  `max_members` + 32 parts, or more than 32 form fields, is a 400 before anything else is
+  built. Between two notes the handler checks whether the client closed the connection (the
+  page's Cancel aborts the request) and then stops converting and answers nothing.
+* **Browser worker** (Pyodide; the web page's own protocol is section 5). The worker keeps
+  the `File` objects (posted to it by structured clone, nothing copied) and gives Python range
+  reads; it steps the job so it can post progress and react to Cancel between notes:
+
+  ```python
+  import json
+  from gnnote.batch import (RangeFile, ZipSource, FileListSource, ChunkSink, Limits, BatchJob,
+                            classify_zip, inspect)
+  from gnnote.convert import Options
+
+  # read_range(start, end) is a JS function: new FileReaderSync().readAsArrayBuffer(file.slice(start, end))
+  zip_file = RangeFile(file_size, read_range)
+  kind = classify_zip(zip_file, file_name)                 # "note": the single-file path, as before
+  source = ZipSource(zip_file, file_name)                  # or FileListSource([(rel_path, size, read_range_i), ...], folder)
+  summary = json.dumps(inspect(source, target, include_pdf))
+  limits = Limits(max_item_bytes=768 * 1024 ** 2,           # the page: BROWSER_NOTE_LIMIT
+                  max_nested_bytes=768 * 1024 ** 2)         # temporary files are in memory here
+  sink = ChunkSink(lambda chunk: post_chunk(to_js(chunk)), 8 * 1024 * 1024)   # Blob parts / FileSystemWritableFileStream
+  job = BatchJob(source, Options(target=target, ...), sink, include_pdf=include_pdf, limits=limits,
+                 progress=lambda done, total, path, status: post_progress(done, total, path, status))
+  while job.step() is not None:   # in JS: await a macrotask between steps; stop on Cancel
+      ...
+  result = job.finish(cancelled)  # json.dumps(result.to_dict()) for the result card
+  ```
+
+  The JS callbacks receive Python `bytes`; `pyodide.ffi.to_js` copies a chunk into a
+  `Uint8Array`. Every document and its bytes are released when its step returns.
+
+  The web page's worker does not run this snippet inline: `gnnote/browser.py` wraps it
+  (`classify(size, read, name)` and `Session(input_json, read, max_item_bytes)` with
+  `inspect` / `start` / `step` / `finish` / `close`, JSON text in and out, failures as codes),
+  so the same code runs under CPython in `tests/test_browser.py` (section 5.1). `start` uses
+  the plan `inspect` made when the target and the PDF choice are the same (a nested archive is
+  not planned twice), and the worker counts the reads of every request apart (a summary asked
+  for during a batch cannot reset the batch's read spy).
+
+### 10.7 Measured (manual run, not in CI)
+
+A 2.18 GiB ZIP (2 336 972 846 bytes: seven real notes -- GoodNotes, Notability, two CollaNote
+notes, one of them a package folder, Samsung Notes, Saber --, a PDF export, a text file and a
+2.2 GB stored video that is skipped), Python 3.13 on Linux: through `RangeFile` + `BatchJob`
++ `ChunkSink` (the worker's path) classifying it read 135 597 bytes, the summary 70 061 bytes,
+the conversion 26.5 MiB in 22 range reads (the largest 5.5 MiB); 1.4 s, peak RSS 78 MB.
+`gnnote batch` on it: 1.5 s, 77 MB (`-o DIR`: 1.0 s, 75 MB). With the 2.2 GB file named
+`.note` (copied, streamed) the output ZIP is 2 333 549 712 bytes with ZIP64 offsets and end
+records: 3.7 s, 77 MB, and Info-ZIP's `unzip -t` finds no errors.
+
+The worker snippet of 10.6 was run as written in Pyodide 314.0.7 (Python 3.14.2, under Node):
+`read_range` a JS function returning `ArrayBuffer` slices, the chunks handed to JS through
+`to_js`, progress posted from Python; the ZIP it produced passes `zipfile.testzip()`. The web
+page itself runs it through `gnnote/browser.py` (section 5.1).
+
+**In Chromium** (158, headless, Linux, 4 shared CPUs; the built page with a local Pyodide
+314.0.7, the archive chosen in the file input; memory is the proportional set size, PSS, of
+all the browser's processes, sampled every 100 ms, with the engine already loaded):
+
+| Archive | Output | Summary | Converting | Reads (count / bytes / largest) | Browser PSS before → peak |
+|---|---|---|---|---|---|
+| the 2.18 GiB ZIP above (2.2 GB video skipped) | `Blob` download, 25.4 MiB | 0.2 s | 2.4 s | 21 / 26.4 MiB / 5.5 MiB | 423 → 538 MB |
+| the same | straight to disk (save picker) | 0.2 s | 2.5 s | 21 / 26.4 MiB / 5.5 MiB | 504 → 596 MB |
+| the same, the 2.2 GB file named `.note` (copied) | straight to disk, 2.17 GiB | 0.2 s | 12.5 s | 572 / 2.17 GiB / 5.5 MiB | 511 → 1 224 MB |
+| the same | `Blob` download, 2.17 GiB | 0.2 s | 12.9 s | 572 / 2.17 GiB / 5.5 MiB | 512 → 3 326 MB |
+| 2.11 GiB: 12 notes of 180 MB (copied) + 2 real notes | straight to disk, 2.11 GiB | 0.2 s | 13.2 s | 28 / 2.11 GiB / 180 MiB | 511 → 1 259 MB |
+| the same | `Blob` download, 2.11 GiB | 0.2 s | 8.7 s | 28 / 2.11 GiB / 180 MiB | 511 → 3 756 MB |
+
+No read is larger than the largest note (a copy over `max_item_bytes` streams in 4 MB reads),
+and a skipped 2.2 GB member is never read. A `Blob` download keeps roughly the output's size
+in memory until it is saved, up to a limit that depends on the RAM: with a persistent (not
+incognito) Chromium profile on a 15 GB machine a 2.885 GB `Blob` output peaked at 3 991 MB of
+browser PSS (1 414 MB saving straight to disk), and in a private or Playwright context, whose
+blob storage is memory-only, a 2.9 GB output became unreadable -- the page then showed "Done"
+and the download was cancelled. Hence the page checks "Save the ZIP straight to disk" by
+default for inputs above 1 GB where the File System Access API exists, warns before
+converting a selection above 1.5 GB whose ZIP can only be kept in memory, and reads every
+`Blob` part and the ZIP's end record back before it offers the download, so a ZIP the browser
+lost is an error that says what to do. Checked with the built page in a non-persistent
+Chromium context (`tests/e2e/run.js`, "Save straight to disk" unticked) on a 3.15 GB ZIP of
+one real note and twelve 250 MB notes that are copied: the 2.93 GB output's read-back failed
+with the very `NotReadableError` text owners see ("The requested file could not be read,
+typically due to permission problems ...") and the page showed `error.batch.blob` instead of
+"Done" (browser RSS peaked at 4.2 GB). Firefox and Safari (the iPad included) have no save
+picker: for archives of several gigabytes there, `gnnote batch` on a computer is the way. Writing to disk holds back the next note while more than 32 MB of output
+wait to be written; within one note the output can run ahead of the disk (the 2.2 GB single
+copy above). The page's runs used the in-browser engine; `tests/e2e/run.js --max-read`
+repeats the read check in CI on a small archive with an 8 MB member that is not a note.
