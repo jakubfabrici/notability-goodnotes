@@ -483,6 +483,29 @@ def test_scale_to_fit_tall_pages():
     assert any("scaled down" in w for w in doc.warnings)
 
 
+def test_session_containers_use_indexed_keys():
+    """Notability reads GLKeyedArchiver containers only as ``NS.object.N`` / ``NS.key.N``.
+
+    With ``NS.objects`` lists every non-empty array or dictionary decodes as empty and the
+    app rejects the note ("Unable to load note") — PDF pages, images and text boxes.
+    """
+    doc = Document(title="indexed", source_format="goodnotes")
+    doc.pdfs["tpl"] = paper_pdf(GN_W, GN_H)
+    doc.pages = [Page(GN_W, GN_H, strokes=[line(0, 0, 10, 10)], background=PdfBackground("tpl", 0))]
+    data = write_note(doc, Opts(paper="plain"))
+    pl, a = load_session(data)
+    for obj in pl["$objects"]:
+        if isinstance(obj, dict):
+            assert "NS.objects" not in obj and "NS.keys" not in obj
+            for key, value in obj.items():
+                if key.startswith(("NS.object.", "NS.key.")):
+                    assert isinstance(value, plistlib.UID)
+    rich = a.get(a.root, "richText")
+    layout = [a.dictionary(d) for d in a.array(a.get(rich, "pageLayoutArray"))]
+    assert layout[0]["kPageLayoutPDFPageNumberKey"] == 1 and "kPageLayoutPDFFileKey" in layout[0]
+    assert len(a.array(a.get(rich, "pdfFiles"))) == 1
+
+
 def test_paper_pdf_mode_backs_every_page():
     doc = Document(title="pdf mode", source_format="goodnotes")
     doc.pdfs["tpl"] = paper_pdf(GN_W, GN_H)

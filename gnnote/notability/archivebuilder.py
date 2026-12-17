@@ -19,7 +19,8 @@ Byte layout produced (``docs/notability-format.md`` Part 2).  The result of
 * Class registration: ``{'$classname': name, '$classes': [name, ..., 'NSObject']}`` stored
   once per class and referenced from each instance's ``'$class'`` key.  ``$classes`` may be
   omitted (the template writes ``InkedSpatialHash`` that way).
-* ``NSArray`` / ``NSMutableArray``: ``{'NS.objects': [...], '$class': ...}``;
+* ``NSArray`` / ``NSMutableArray``: ``{"NS.object.0": UID, ...}`` for GLKeyedArchiver (the only form
+  Notability decodes), ``{"NS.objects": [...]}`` for NSKeyedArchiver;
   ``NSDictionary`` / ``NSMutableDictionary``: parallel ``NS.keys`` / ``NS.objects`` lists
   (keys are UIDs of interned strings or ints).
 * ``NSMutableString``: ``{'NS.bytes': b'utf-8'}`` (Session.plist) or ``{'NS.string': str}``
@@ -182,8 +183,24 @@ class ArchiveBuilder:
 
     # -- Foundation containers -----------------------------------------------------------
 
+    @property
+    def indexed(self) -> bool:
+        """GLKeyedArchiver containers use ``NS.object.N`` / ``NS.key.N`` keys, values by UID.
+
+        Notability decodes only that form: an ``NS.objects`` list is read as an empty
+        container, so any non-empty array or dictionary (PDF pages, images, text boxes)
+        made the note fail to load ("Unable to load note").
+        """
+        return self.archiver == "GLKeyedArchiver"
+
+    def _ref(self, value: Any) -> Any:
+        return value if isinstance(value, UID) else self.add(value)
+
     def array(self, items: Iterable[Any], mutable: bool = False) -> UID:
-        return self.object("NSMutableArray" if mutable else "NSArray", {"NS.objects": list(items)})
+        name = "NSMutableArray" if mutable else "NSArray"
+        if self.indexed:
+            return self.object(name, {f"NS.object.{i}": self._ref(v) for i, v in enumerate(items)})
+        return self.object(name, {"NS.objects": list(items)})
 
     def dictionary(self, pairs: Iterable[Tuple[Any, Any]], mutable: bool = True) -> UID:
         """``NS.keys`` / ``NS.objects`` dictionary.  ``str`` keys are interned, ints added."""
@@ -197,8 +214,14 @@ class ArchiveBuilder:
             else:
                 keys.append(self.add(key))
             values.append(value)
-        return self.object("NSMutableDictionary" if mutable else "NSDictionary",
-                           {"NS.keys": keys, "NS.objects": values})
+        name = "NSMutableDictionary" if mutable else "NSDictionary"
+        if self.indexed:
+            fields: Dict[str, Any] = {}
+            for i, (k, v) in enumerate(zip(keys, values)):
+                fields[f"NS.key.{i}"] = k
+                fields[f"NS.object.{i}"] = self._ref(v)
+            return self.object(name, fields)
+        return self.object(name, {"NS.keys": keys, "NS.objects": values})
 
     def date(self, unix_seconds: float) -> UID:
         return self.object("NSDate", {"NS.time": float(unix_seconds) - APPLE_EPOCH_OFFSET})
