@@ -19,6 +19,8 @@ import { t, tn, applyLanguage, initialLang, rememberLang, currentLang, LANGS, LA
 import { FORMATS } from "./formats.js";
 
 const PYODIDE_CDN = "https://cdn.jsdelivr.net/pyodide/v314.0.7/full/";
+// share sheets give up on very large files; above this only the download is offered
+const SHARE_LIMIT = 1024 * 1024 * 1024;
 const STAT_ORDER = ["pages", "strokes", "images", "texts", "pdfs"];
 // target format -> element holding the options that only apply to it
 const TARGET_OPTIONS = { notability: "opts-notability", pdf: "opts-pdf" };
@@ -85,6 +87,7 @@ const el = {
   download: $("download"),
   hostedHint: $("hosted-hint"),
   share: $("share"),
+  shareNote: $("share-note"),
   stats: $("stats").querySelector("tbody"),
   warnings: $("warnings"),
   warningsNone: $("warnings-none"),
@@ -111,6 +114,7 @@ const el = {
   batchResultName: $("batch-result-name"),
   batchDownload: $("batch-download"),
   batchShare: $("batch-share"),
+  batchShareNote: $("batch-share-note"),
   batchSaved: $("batch-saved"),
   batchCounts: $("batch-counts").querySelector("tbody"),
   batchFailedBox: $("batch-failed-box"),
@@ -1799,7 +1803,7 @@ function renderBatchResult(res) {
 
   let canShare = false;
   try {
-    canShare = !!(res.file && navigator.canShare && navigator.share && navigator.canShare({ files: [res.file] }));
+    canShare = !!(res.file && res.file.size <= SHARE_LIMIT && navigator.canShare && navigator.share && navigator.canShare({ files: [res.file] }));
   } catch (e) {
     canShare = false;
   }
@@ -1807,15 +1811,10 @@ function renderBatchResult(res) {
   show(el.batchShare, canShare && !state.downloads);
 }
 
-el.batchShare.addEventListener("click", async () => {
+el.batchShare.addEventListener("click", () => {
   const res = state.lastBatch;
   if (!res || !res.file) return;
-  try {
-    await navigator.share({ files: [res.file], title: res.name });
-  } catch (e) {
-    if (e && e.name === "AbortError") return;
-    showError(t("result.share.failed", { error: e && e.message ? e.message : String(e) }));
-  }
+  shareOrDownload(res.file, res.name, el.batchDownload, el.batchShareNote);
 });
 
 el.batchDownload.addEventListener("click", async (event) => {
@@ -1874,7 +1873,7 @@ function renderResult(res) {
   // share button only when the platform can share files
   let canShare = false;
   try {
-    canShare = !!(navigator.canShare && navigator.share && navigator.canShare({ files: [res.file] }));
+    canShare = !!(res.file.size <= SHARE_LIMIT && navigator.canShare && navigator.share && navigator.canShare({ files: [res.file] }));
   } catch (e) {
     canShare = false;
   }
@@ -1883,14 +1882,29 @@ function renderResult(res) {
   el.convert.textContent = t("convert.again");
 }
 
-el.share.addEventListener("click", async () => {
-  if (!state.last) return;
+// Share a result file.  Safari and Chrome refuse some shares with NotAllowedError ("Permission
+// denied"): a file type they do not share, a file too large for the share sheet, or a gesture
+// that expired.  That is not a failed conversion: the file is downloaded instead (on iPad it
+// lands in the Files app's Downloads folder) and a short note says where it went.
+async function shareOrDownload(file, name, link, note) {
+  show(note, false);
+  // a neutral type: some browsers refuse to share the custom types of .note / .goodnotes
+  const shared = file.type === "application/zip" ? file
+    : new File([file], name, { type: "application/octet-stream" });
   try {
-    await navigator.share({ files: [state.last.file], title: state.last.name });
+    await navigator.share({ files: [shared], title: name });
+    return;
   } catch (e) {
-    if (e && e.name === "AbortError") return; // user dismissed the sheet
-    showError(t("result.share.failed", { error: e && e.message ? e.message : String(e) }));
+    if (e && e.name === "AbortError") return; // the user closed the share sheet
   }
+  note.textContent = t("result.share.fallback");
+  show(note, true);
+  link.click();
+}
+
+el.share.addEventListener("click", () => {
+  if (!state.last || !state.last.file) return;
+  shareOrDownload(state.last.file, state.last.name, el.download, el.shareNote);
 });
 
 // Hosted viewers (the page published as a claude.ai artifact) block ordinary downloads and
