@@ -208,6 +208,25 @@ browser), choose or drop a note file of any app in the table above (a OneNote no
 the result into the other app. The conversion runs in the browser with
 Pyodide (about 13.5 MB downloaded on first use); files never leave the device.
 
+Many notes at once: choose several files together, a whole folder ("Choose folder", or drag
+the folder onto the page; on the iPad, which has no folder picker, compress the folder in the
+Files app first: touch and hold it › Compress) or a ZIP of notes in folders. The page lists
+what it found ("Found 12 notes in 5 folders: GoodNotes 7, Notability 3, OneNote 2"; PDF files
+only when "Convert the PDF files too" is ticked), converts them one by one with a Cancel
+button, and gives one ZIP, `<folder or ZIP name> (<Target app>).zip`, with the same folders,
+the notes already in the target app's format copied unchanged and `gnnote-report.txt`
+describing every note; the result card lists the notes that failed and why. A `.zip` that is
+one note (a OneNote notebook, a zipped CollaNote package) still converts as one note. Archives
+of several gigabytes work: the page never reads an archive whole, only its table of contents
+and then one note at a time, and in Chrome and Edge on a computer it can write the output ZIP
+straight to disk while converting. Elsewhere (Firefox, Safari, the iPad) the converted ZIP is
+kept in the browser's memory until you save it: for an archive of several gigabytes the page
+warns first, and if the browser cannot keep the ZIP it says so; `gnnote batch` on a computer
+has no such limit. A single note larger than 768 MB is beyond the browser; `gnnote convert`
+converts it. A file the browser cannot read (a OneDrive, Google Drive or iCloud
+file that is not downloaded to the device, or one changed or moved after it was chosen) gets a
+message saying what to do instead of the browser's raw error.
+
 To serve the page yourself:
 
 ```sh
@@ -234,10 +253,47 @@ python3 -m gnnote convert Annotated.pdf                       # Annotated.note, 
 python3 -m gnnote info Note.note [--json]                     # format, title, pages, counts, warnings
 python3 -m gnnote batch ~/Notes -o ~/Converted --to notability
 python3 -m gnnote batch ~/PDFs --include-pdf --to goodnotes   # batch skips .pdf files unless asked
+python3 -m gnnote batch Notes.zip --to notability            # every note in the ZIP -> "Notes (Notability).zip"
+python3 -m gnnote batch Notes.zip -o ~/Converted              # ... or extracted, converted, into a folder
+python3 -m gnnote batch ~/Notes -r -o ~/Converted             # sub-folders too, mirrored
+python3 -m gnnote batch ~/Notes -r --to notability            # ... or next to each note (never overwrites)
+python3 -m gnnote batch ~/Notes -r --zip ~/Notes-converted.zip
 ```
 
-Exit codes: 0 success, 1 a file could not be read or converted, 2 usage error. Warnings go
-to stderr, one per line. `pip install .` also installs a `gnnote` console script.
+`batch` on a folder converts the notes at its top level (outputs next to them, or in `-o`);
+`-r` takes the sub-folders too. With no `-o` / `--zip` (or `-o` naming the same folder) the
+outputs go next to the notes, in their own folders, and no file is ever overwritten: a
+note whose output name is taken (by an earlier run, or by another note of yours, such as
+`Biology.note` next to `Biology.goodnotes`) is left as it is and reported, so running it
+again changes nothing. Each output gets
+its name only once it is written whole, so a run stopped half-way (Ctrl-C, a full disk)
+leaves no broken file behind. Ctrl-C lets the note being converted finish and then completes
+the output with the notes done so far; pressing it again stops at once (a `--zip` output is
+then not written). A ZIP archive of notes in folders (for example a folder the
+iPad's Files app compressed) is always walked through, nested ZIP archives included, and
+written to one ZIP (or with `-o` into a folder) that keeps the folders, renames converted
+files with the target extension, copies notes that already are in the target format (so do
+`--zip` and `-r -o`; the plain `DIR -o OUTDIR` leaves them out, as it always did), and
+ends with `gnnote-report.txt` (one line per note, warnings, totals). Folders that are one
+note (a CollaNote `.cnote` package, a Samsung Notes note folder, a OneNote notebook folder)
+count as one note; files that are not notes are skipped and counted by extension; a note
+that fails is reported and the others still convert. Names in a ZIP made by Windows'
+"Compressed (zipped) folder" (stored in the system's DOS code page, 852 for Slovak) are read
+in the code page that suits them, this computer's language first in a tie;
+`--name-encoding cp852` sets it (also for the names of such a ZIP unpacked by `unzip`, when
+`-r --zip` packs them again; `-r` alone keeps them as they are on disk). Archives of several
+gigabytes work: the archive is read one note at a time and the output ZIP is written as it goes. `batch`
+converts notes up to 1 GB each; `convert` takes a note of any size. An output that cannot be
+written (`--zip` naming a folder, `-o` naming a file) is refused before anything is converted,
+and piping the listing into `head` or `less` and quitting early (or a listing that cannot be
+written at all) does not stop the run.
+
+Exit codes: 0 success, 1 a file could not be read or converted (or a batch was
+interrupted), 2 usage error, 130 a batch stopped by a second Ctrl-C. Warnings go
+to stderr, one per line. A character that the output's encoding cannot hold (an emoji in a
+note's name, with the output redirected to a file on Windows, which writes it in the ANSI
+code page) is printed as an escape such as `\U0001f4da`; the files keep their real names.
+`pip install .` also installs a `gnnote` console script.
 
 ### Python
 
@@ -247,6 +303,15 @@ from gnnote.convert import convert, Options
 result = convert(open("Notebook.goodnotes", "rb").read(), "Notebook.goodnotes", Options(paper="plain"))
 open(result.filename, "wb").write(result.data)   # Notebook.note
 print(result.stats, result.warnings)
+
+# a ZIP archive (or a folder) of notes: one output ZIP, written as it goes
+from gnnote.batch import ZipSource, DirectorySource, convert_batch, inspect
+
+with open("Notes.zip", "rb") as archive, open("Notes (Notability).zip", "wb") as out:
+    source = ZipSource(archive, "Notes.zip")
+    print(inspect(source, "notability"))            # the notes found, before converting
+    result = convert_batch(source, Options(target="notability"), out)
+print(result.totals)                                # converted, copied, failed, skipped ...
 ```
 
 ### Server
@@ -256,11 +321,24 @@ python3 -m gnnote.server --host 0.0.0.0 --port 8000 [--dist dist]
 curl -F file=@Notebook.goodnotes "http://127.0.0.1:8000/api/convert?paper=plain" -o Notebook.note
 ```
 
-`GET /api/health` answers `{"ok": true, "version": ..., "maxUpload": bytes, "formats": [...]}`; `POST /api/convert` takes a multipart `file` (up to
+`GET /api/health` answers `{"ok": true, "version": ..., "maxUpload": bytes, "maxBatchUpload": bytes, "batch": true, "formats": [...]}`; `POST /api/convert` takes a multipart `file` (up to
 300 MB; larger uploads are refused by the page before uploading) plus `to`, `paper`, `pressure`, `simplify`, `pdf_ink` and `title` as query or form parameters and
 returns the converted file with `X-GnNote-Warnings` and `X-GnNote-Stats` JSON headers. The
 web page uses the server automatically when it is served by `gnnote.server`, and Pyodide
 otherwise.
+
+`POST /api/classify` tells the page whether a `.zip` is one note or an archive of notes from
+its first 64 KB and its tail (the central directory), without uploading the archive.
+
+`POST /api/batch` converts a whole archive or folder: one multipart file part holding a `.zip`,
+or many file parts whose filenames are the relative paths, plus the parameters above and
+`include_pdf`. The upload (up to 8 GB, `--max-batch-upload MB`) is spooled to a temporary file
+and the output ZIP streamed back with `gnnote-report.txt` inside and the per-note results in
+the `X-GnNote-Batch-Totals` / `X-GnNote-Batch-Items` JSON headers:
+
+```sh
+curl -F file=@Notes.zip "http://127.0.0.1:8000/api/batch?to=notability" -o "Notes (Notability).zip"
+```
 
 ### Docker
 
@@ -281,7 +359,9 @@ docker compose up -d        # builds the image (vendored Pyodide) and serves por
 | `--ribbon` | | Experimental variable-width GoodNotes strokes; currently falls back to flat strokes with a warning. |
 | `--pdf-ink flatten` (default) | `pdf_ink=flatten` | PDF output: ink drawn into the pages (looks the same in every viewer). |
 | `--pdf-ink annotations` | `pdf_ink=annotations` | PDF output: every stroke an ink annotation (movable / erasable in PDF apps; drawn identically). |
-| `--include-pdf` (`batch` only) | | Also convert the `.pdf` files of the folder (off by default: PDF exports usually sit next to their notebooks and would map to the same output name). |
+| `--include-pdf` (`batch` only) | `include_pdf=1` (`/api/batch`) | Also convert the `.pdf` files of the folder (off by default: PDF exports usually sit next to their notebooks and would map to the same output name). |
+| `-r`, `--recursive` (`batch` only) | | Also convert the notes in sub-folders of a folder (a ZIP archive is always walked through). |
+| `--zip OUT.zip` (`batch` only) | (`/api/batch` always answers a ZIP) | Write everything, in its folders, into one ZIP with `gnnote-report.txt`; the default for a ZIP input is `<name> (<Target app>).zip` next to it. |
 
 ## Development
 

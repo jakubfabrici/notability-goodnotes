@@ -9,6 +9,30 @@
 //                   {type:"done", id, name, buffer, warnings, stats, sourceFormat, targetFormat}
 //                   (buffer transferred)  |  {type:"error", id, message, traceback}
 //
+// Batches (a ZIP archive of notes, a folder, several files; gnnote/browser.py):
+//   main -> worker  {type:"classify", id, file, name}      -> {type:"done", id, kind, reads}
+//   main -> worker  {type:"inspect", id, token, input, target, includePdf, maxItemBytes}
+//                                                          -> {type:"done", id, summary, reads}
+//   main -> worker  {type:"batch", id, token, input, options, includePdf, maxItemBytes, chunks}
+//   worker -> main  {type:"batch-start", id, total}, then per item
+//                   {type:"batch-progress", id, done, total, path, status}* and
+//                   {type:"chunk", id, blob, size}* (the output ZIP in order, as Blobs; with
+//                   chunks:"buffers" {type:"chunk", id, buffer, size}, buffers transferred),
+//                   then {type:"done", id, result, filename, reads}
+//   main -> worker  {type:"written", id, bytes}  chunks:"buffers" only: the page has written
+//                                         that much; the worker waits for it before the next
+//                                         note when more than 32 MB are outstanding
+//   main -> worker  {type:"cancel", id}   the batch stops after the current note and the ZIP
+//                                         is finished with what was done
+//   main -> worker  {type:"release"}      forget the opened input (another selection)
+//   Errors: {type:"error", id, code?, message, traceback, reads?}; code is one of unreadable,
+//   invalid, budget, output, error (gnnote/browser.py).
+//   input = {kind:"zip", name, file} | {kind:"files", name, files:[File], paths:[string]}:
+//   File objects arrive by structured clone (no bytes copied) and Python reads them in place
+//   with FileReaderSync range reads, so a multi-gigabyte ZIP is never read whole (Chromium's
+//   File.arrayBuffer() fails above about 2 GB with NotReadableError).  `reads` counts those
+//   reads ({count, bytes, largest}): the page publishes it for tests/e2e/run.js.
+//
 // Pyodide needs a module worker because pyodide.asm.mjs is an ES module; it is
 // loaded with a dynamic import so the base URL can be chosen at runtime (CDN,
 // window.PYODIDE_BASE or a vendored ./pyodide/ directory).  The package arrives
@@ -25,6 +49,8 @@ let pyodide = null;
 let convertFn = null;
 let releaseFn = null;
 let versionFn = null;
+let classifyFn = null;
+let sessionFn = null;
 let initPromise = null;
 
 function post(msg, transfer) {
@@ -168,6 +194,14 @@ def _gn_version():
         return getattr(gnnote, "__version__", "")
     except Exception:
         return ""
+
+def _gn_classify(size, read, name):
+    from gnnote.browser import classify
+    return classify(size, read, name)
+
+def _gn_session(input_json, read, max_item_bytes):
+    from gnnote.browser import Session
+    return Session(input_json, read, max_item_bytes or None)
 `;
 
 const DEFAULT_CDN = "https://cdn.jsdelivr.net/pyodide/v314.0.7/full/";
@@ -213,6 +247,8 @@ async function init(msg) {
   convertFn = pyodide.globals.get("_gn_convert");
   releaseFn = pyodide.globals.get("_gn_release");
   versionFn = pyodide.globals.get("_gn_version");
+  classifyFn = pyodide.globals.get("_gn_classify");
+  sessionFn = pyodide.globals.get("_gn_session");
   const version = versionFn();
   const python = pyodide.runPython("import sys; sys.version.split()[0]");
   post({ type: "ready", python: String(python), version: String(version || "") });
@@ -273,8 +309,233 @@ async function convert(msg) {
   );
 }
 
+// ---------- batches ----------
+
+// Every request counts the reads of the chosen files it makes (the read spy of
+// tests/e2e/run.js): a counter of its own, so a summary asked for while a batch runs cannot
+// reset or add to the batch's numbers.
+function newReads() {
+  return { count: 0, bytes: 0, largest: 0 };
+}
+let syncReader = null;
+let current = null; // {token, session (PyProxy of gnnote.browser.Session), reads}
+const cancelled = new Set();
+// Disk output: bytes the page has written so far per batch id, and who waits for more.
+const written = new Map();
+const writeWaiters = new Map();
+// Before the next note, at most this much output may wait for the page to write it.
+const MAX_UNWRITTEN = 32 * 1024 * 1024;
+
+function wakeWriter(id) {
+  const wake = writeWaiters.get(id);
+  if (wake) {
+    writeWaiters.delete(id);
+    wake();
+  }
+}
+
+function resetReads(reads) {
+  reads.count = 0;
+  reads.bytes = 0;
+  reads.largest = 0;
+}
+
+/** read(index, start, end) over the chosen File objects: one FileReaderSync range read. */
+function rangeReader(files, reads) {
+  if (!syncReader) syncReader = new FileReaderSync();
+  return (index, start, end) => {
+    const file = files[index];
+    const size = end - start;
+    reads.count += 1;
+    reads.bytes += size;
+    if (size > reads.largest) reads.largest = size;
+    // throws NotReadableError / NotFoundError for a cloud placeholder, a moved or changed file
+    return syncReader.readAsArrayBuffer(file.slice(start, end));
+  };
+}
+
+function inputFiles(input) {
+  return input.kind === "zip" ? [input.file] : Array.from(input.files || []);
+}
+
+function inputJson(input) {
+  // the page's language, then the browser's: the code pages preferred for names in a ZIP
+  // archive that are not marked UTF-8 (gnnote.batch.name_encodings)
+  const languages = Array.from(input.languages || []).map(String).slice(0, 16);
+  if (input.kind === "zip") {
+    return JSON.stringify({ kind: "zip", name: String(input.name || ""), size: input.file.size, languages: languages });
+  }
+  const files = Array.from(input.files || []);
+  const paths = Array.from(input.paths || []);
+  return JSON.stringify({
+    kind: "files",
+    name: String(input.name || ""),
+    files: files.map((f, i) => [String(paths[i] || f.name), f.size]),
+    languages: languages,
+  });
+}
+
+function releaseSession() {
+  if (!current) return;
+  const session = current.session;
+  current = null;
+  try {
+    session.close();
+  } catch (e) {
+    /* ignore */
+  }
+  try {
+    session.destroy();
+  } catch (e) {
+    /* ignore */
+  }
+}
+
+/** The session of the chosen input (reused while the same selection is shown): {session, reads}. */
+async function sessionFor(msg) {
+  if (initPromise) await initPromise;
+  if (!pyodide || !sessionFn) throw new Error("engine not initialised");
+  if (current && current.token === msg.token) return current;
+  releaseSession();
+  const input = msg.input || {};
+  const reads = newReads();
+  const session = sessionFn(inputJson(input), rangeReader(inputFiles(input), reads), msg.maxItemBytes || 0);
+  current = { token: msg.token, session: session, reads: reads };
+  return current;
+}
+
+function postFailure(id, answer, reads) {
+  post({
+    type: "error",
+    id: id,
+    code: answer.code || "error",
+    message: answer.message || "error",
+    traceback: answer.traceback || "",
+    reads: reads || null,
+  });
+}
+
+async function classify(msg) {
+  if (initPromise) await initPromise;
+  if (!pyodide || !classifyFn) throw new Error("engine not initialised");
+  const reads = newReads();
+  const file = msg.file;
+  const read = rangeReader([file], reads);
+  const answer = JSON.parse(String(classifyFn(file.size, (start, end) => read(0, start, end), String(msg.name || file.name))));
+  if (!answer.ok) return postFailure(msg.id, answer, reads);
+  post({ type: "done", id: msg.id, kind: answer.kind, reads: reads });
+}
+
+async function inspect(msg) {
+  const { session, reads } = await sessionFor(msg);
+  resetReads(reads);
+  const answer = JSON.parse(String(session.inspect(msg.target || null, !!msg.includePdf)));
+  if (!answer.ok) {
+    releaseSession(); // reopen next time: the file may be readable again
+    return postFailure(msg.id, answer, reads);
+  }
+  post({ type: "done", id: msg.id, summary: answer.summary, reads: reads });
+}
+
+// A macrotask boundary between two notes, so a "cancel" message can be handled; a
+// MessageChannel message is not clamped like a nested setTimeout(0).
+function nextTask() {
+  return new Promise((resolve) => {
+    const channel = new MessageChannel();
+    channel.port1.onmessage = () => {
+      channel.port1.close();
+      resolve();
+    };
+    channel.port2.postMessage(null);
+  });
+}
+
+async function runBatch(msg) {
+  const id = msg.id;
+  const { session, reads } = await sessionFor(msg);
+  current = null; // this batch owns the session now: a later selection cannot close it under us
+  resetReads(reads); // the summary's reads are not the batch's
+  // The output ZIP leaves Python in chunks.  For a download each is copied straight out of the
+  // WASM heap into a Blob (the browser's blob storage holds it, not a JavaScript heap, and
+  // posting a Blob passes a handle); for a file on disk it is an ArrayBuffer transferred to the
+  // page, which writes it and lets it go (its memory counts for the garbage collector, a
+  // Blob's does not).
+  const asBuffers = msg.chunks === "buffers";
+  let posted = 0;
+  written.set(id, 0);
+  const writeChunk = (chunk) => {
+    const view = chunk.getBuffer("u8");
+    let part;
+    try {
+      part = asBuffers ? view.data.slice().buffer : new Blob([view.data]);
+    } finally {
+      view.release();
+    }
+    if (asBuffers) {
+      posted += part.byteLength;
+      post({ type: "chunk", id: id, buffer: part, size: part.byteLength }, [part]);
+    } else {
+      post({ type: "chunk", id: id, blob: part, size: part.size });
+    }
+  };
+  const onProgress = (done, total, path, status) => {
+    post({ type: "batch-progress", id: id, done: done, total: total, path: String(path), status: String(status) });
+  };
+  try {
+    const started = JSON.parse(String(session.start(JSON.stringify(msg.options || {}), !!msg.includePdf, writeChunk, onProgress)));
+    if (!started.ok) return postFailure(id, started, reads);
+    post({ type: "batch-start", id: id, total: started.total });
+    let stop = false;
+    for (;;) {
+      // backpressure for a file on disk: the page acknowledges what it wrote ("written");
+      // one note's output may run ahead, but not the whole archive's
+      while (asBuffers && posted - (written.get(id) || 0) > MAX_UNWRITTEN && !cancelled.has(id)) {
+        await new Promise((resolve) => writeWaiters.set(id, resolve));
+      }
+      if (cancelled.has(id)) {
+        stop = true;
+        break;
+      }
+      if (session.step() !== 1) break;
+      await nextTask();
+    }
+    const answer = JSON.parse(String(session.finish(stop)));
+    if (!answer.ok) return postFailure(id, answer, reads);
+    post({ type: "done", id: id, result: answer.result, filename: answer.filename, reads: reads });
+  } finally {
+    cancelled.delete(id);
+    written.delete(id);
+    writeWaiters.delete(id);
+    // every document, buffer and proxy of this batch
+    try {
+      session.close();
+    } catch (e) {
+      /* ignore */
+    }
+    try {
+      session.destroy();
+    } catch (e) {
+      /* ignore */
+    }
+  }
+}
+
 self.onmessage = async (event) => {
   const msg = event.data || {};
+  if (msg.type === "cancel") {
+    cancelled.add(msg.id);
+    wakeWriter(msg.id);
+    return;
+  }
+  if (msg.type === "written") {
+    if (written.has(msg.id)) written.set(msg.id, msg.bytes);
+    wakeWriter(msg.id);
+    return;
+  }
+  if (msg.type === "release") {
+    releaseSession();
+    return;
+  }
   try {
     if (msg.type === "init") {
       if (!initPromise) {
@@ -283,14 +544,23 @@ self.onmessage = async (event) => {
       await initPromise;
     } else if (msg.type === "convert") {
       await convert(msg);
+    } else if (msg.type === "classify") {
+      await classify(msg);
+    } else if (msg.type === "inspect") {
+      await inspect(msg);
+    } else if (msg.type === "batch") {
+      await runBatch(msg);
     }
   } catch (e) {
+    if (msg.type === "inspect") releaseSession();
     if (msg.type === "init") {
       initPromise = null; // allow the main thread to retry with another base URL
       pyodide = null;
       convertFn = null;
       releaseFn = null;
       versionFn = null;
+      classifyFn = null;
+      sessionFn = null;
     }
     const info = errorInfo(e);
     post({ type: "error", id: msg.id, stage: msg.type, message: info.message, traceback: info.traceback });

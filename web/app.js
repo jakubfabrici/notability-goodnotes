@@ -6,8 +6,16 @@
 // Pyodide assets come from window.PYODIDE_BASE if set, else from a sibling
 // pyodide/ directory when pyodide/pyodide.mjs answers a HEAD request
 // (vendored build), else from the jsDelivr CDN.
+//
+// One file is converted as before (a .zip only when it is one note: a OneNote notebook,
+// a zipped CollaNote package ...).  A ZIP archive of notes, a folder (picker or drop) or
+// several files at once make a batch (gnnote/batch.py): a summary first, then one output
+// ZIP.  In the browser the File objects go to the worker as they are and Python reads them
+// with range reads, so an archive of several gigabytes is never read whole (Chromium's
+// File.arrayBuffer() fails above about 2 GB); the output ZIP comes back in chunks that
+// become Blob parts or, with the File System Access API, go straight to a file on disk.
 
-import { t, applyLanguage, initialLang, rememberLang, currentLang, LANGS, LANG_NAMES } from "./i18n.js";
+import { t, tn, applyLanguage, initialLang, rememberLang, currentLang, LANGS, LANG_NAMES } from "./i18n.js";
 import { FORMATS } from "./formats.js";
 
 const PYODIDE_CDN = "https://cdn.jsdelivr.net/pyodide/v314.0.7/full/";
@@ -19,13 +27,41 @@ const MIME_TYPES = {
   goodnotes: "application/x-goodnotes",
   pdf: "application/pdf",
 };
+const MB = 1024 * 1024;
+const GB = 1024 * MB;
+// The largest single note the in-browser engine reads into memory (WASM is limited to 4 GB,
+// and a note's bytes, its document and its output are there together): a bigger file fails
+// with a message pointing to gnnote convert, which has no size limit.  It is lower than the
+// 1 GB the command-line tool and the server take in a batch (gnnote/batch.py Limits), and it
+// also bounds a compressed ZIP inside the input (the worker's temporary files are in memory).
+const BROWSER_NOTE_LIMIT = 768 * MB;
+// Above this input size the "save straight to disk" option starts checked.
+const DISK_SUGGESTED = GB;
+// Above this size of the notes found, the summary warns when the ZIP can only be kept in
+// memory (Blob parts): browser blob storage is limited (a private window keeps it all in
+// memory), see docs/design.md section 10.7.
+const LARGE_IN_MEMORY = 1.5 * GB;
+// A dropped folder is walked to at most this many files and this depth.
+const DROP_MAX_FILES = 20000;
+const DROP_MAX_DEPTH = 32;
+// Rows rendered in the item lists (the report inside the ZIP has all of them).
+const LIST_LIMIT = 500;
+// Failure codes of gnnote/batch.py and gnnote/browser.py that have a translated text.
+const ITEM_CODES = ["too_large", "unreadable", "invalid", "budget", "error", "cancelled"];
+// iOS / iPadOS: webkitdirectory picks nothing useful there; iPadOS reports itself as a Mac.
+const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent || "") ||
+  (navigator.platform === "MacIntel" && (navigator.maxTouchPoints || 0) > 1);
+const FOLDER_PICKER = !IS_IOS && "webkitdirectory" in document.createElement("input");
 
 const $ = (id) => document.getElementById(id);
 const el = {
   lang: $("lang"),
   dropzone: $("dropzone"),
   file: $("file"),
+  folder: $("folder"),
   choose: $("choose"),
+  chooseFolder: $("choose-folder"),
+  ipadHint: $("ipad-hint"),
   fileInfo: $("file-info"),
   fileName: $("file-name"),
   fileDirection: $("file-direction"),
@@ -42,6 +78,8 @@ const el = {
   progressBytes: $("progress-bytes"),
   progressBar: $("progress-bar"),
   progressFill: $("progress-fill"),
+  progressActions: $("progress-actions"),
+  cancel: $("cancel"),
   result: $("result"),
   resultName: $("result-name"),
   download: $("download"),
@@ -51,6 +89,37 @@ const el = {
   warnings: $("warnings"),
   warningsNone: $("warnings-none"),
   warningsLang: $("warnings-lang"),
+  batch: $("batch"),
+  batchName: $("batch-name"),
+  batchStatus: $("batch-status"),
+  batchFormats: $("batch-formats"),
+  batchCopy: $("batch-copy"),
+  batchPdf: $("batch-pdf"),
+  includePdf: $("include-pdf"),
+  includePdfLabel: $("include-pdf-label"),
+  batchSkipped: $("batch-skipped"),
+  batchNotes: $("batch-notes"),
+  batchNotesLang: $("batch-notes-lang"),
+  batchLarge: $("batch-large"),
+  batchList: $("batch-list"),
+  batchListSummary: $("batch-list-summary"),
+  batchItems: $("batch-items"),
+  batchDisk: $("batch-disk"),
+  saveToDisk: $("save-to-disk"),
+  batchResult: $("batch-result"),
+  batchResultHeading: $("batch-result-heading"),
+  batchResultName: $("batch-result-name"),
+  batchDownload: $("batch-download"),
+  batchShare: $("batch-share"),
+  batchSaved: $("batch-saved"),
+  batchCounts: $("batch-counts").querySelector("tbody"),
+  batchFailedBox: $("batch-failed-box"),
+  batchFailed: $("batch-failed"),
+  batchResultNotes: $("batch-result-notes"),
+  batchAll: $("batch-all"),
+  batchAllSummary: $("batch-all-summary"),
+  batchAllItems: $("batch-all-items"),
+  batchWarningsLang: $("batch-warnings-lang"),
   error: $("error"),
   errorMessage: $("error-message"),
   errorHelp: $("error-help"),
@@ -61,27 +130,58 @@ const el = {
 };
 
 const state = {
-  file: null,           // File chosen by the user
+  file: null,           // File chosen by the user (one note)
+  classifying: null,    // Promise: is the chosen .zip one note or an archive of notes?
+  batch: null,          // a batch selection {kind: "zip"|"files", name, file | files+paths, size, token}
+  summary: null,        // what the batch will do (gnnote.batch.inspect, or a names-only estimate)
+  summarySeq: 0,
+  scanning: false,      // a summary is being made (Convert waits for it)
+  dropSeq: 0,           // a dropped folder being walked is used only if nothing replaced it meanwhile
+  pdfCount: 0,          // PDF files in the batch selection (the checkbox label)
   engine: "unknown",    // "server" | "browser" | "failed"
+  engineDetected: null, // Promise resolved once the engine is known
   engineError: null,
   worker: null,
   workerReady: null,    // Promise resolved when the worker posted "ready"
   workerProgress: null, // last engine progress {loaded,total}
+  workerLoaded: false,  // the worker posted "ready"
   busy: false,
+  run: null,            // the batch being converted {kind, id, stopping, xhr?}
   maxUpload: 0,         // server engine: largest accepted upload in bytes (from api/health)
+  maxBatchUpload: 0,    // server engine: largest POST api/batch body
   versionInfo: null,    // version.json of the build, when it exists
   last: null,           // last result {file, name, stats, warnings, ...}
   lastUrl: null,        // object URL of the last result
+  lastBatch: null,      // last batch result {name, blob, file, result, savedToDisk, ...}
+  lastBatchUrl: null,
   seq: 0,
 };
 
 // ---------- helpers ----------
 
+// Numbers in the page's language: "1,5 MB" in Slovak and Ukrainian, "1.5 MB" in English.
+const numberFormats = new Map();
+
+function formatNumber(value, digits) {
+  const key = currentLang() + ":" + digits;
+  let format = numberFormats.get(key);
+  if (!format) {
+    try {
+      format = new Intl.NumberFormat(currentLang(), { minimumFractionDigits: digits, maximumFractionDigits: digits });
+    } catch (err) {
+      format = { format: (v) => v.toFixed(digits) };  // no Intl for this language
+    }
+    numberFormats.set(key, format);
+  }
+  return format.format(value);
+}
+
 function formatBytes(n) {
   if (!isFinite(n) || n < 0) return "?";
-  if (n < 1024) return n + " B";
-  if (n < 1024 * 1024) return (n / 1024).toFixed(0) + " kB";
-  return (n / (1024 * 1024)).toFixed(1) + " MB";
+  if (n < 1024) return formatNumber(n, 0) + " B";
+  if (n < 1024 * 1024) return formatNumber(n / 1024, 0) + " kB";
+  if (n < GB) return formatNumber(n / (1024 * 1024), 1) + " MB";
+  return formatNumber(n / GB, 2) + " GB";
 }
 
 function show(node, visible) {
@@ -109,8 +209,19 @@ function setProgress(message, bytes) {
   }
 }
 
+/** Progress of a batch: a message, an optional second line and a bar at done/total. */
+function setBatchProgress(message, done, total, note) {
+  show(el.progress, true);
+  el.progressMessage.textContent = message;
+  el.progressBytes.textContent = note || "";
+  show(el.progressBytes, !!note);
+  show(el.progressBar, total > 0);
+  if (total > 0) el.progressFill.style.width = Math.min(100, (100 * done) / total).toFixed(1) + "%";
+}
+
 function hideProgress() {
   show(el.progress, false);
+  show(el.progressActions, false);
 }
 
 function showError(message, traceback, help) {
@@ -129,6 +240,26 @@ function showError(message, traceback, help) {
 
 function hideError() {
   show(el.error, false);
+}
+
+/** The error shown when the browser cannot read a chosen file (its raw message is only a detail). */
+function readError(file, cause) {
+  const name = (file && file.name) || "";
+  // A folder dropped where the entries API is missing arrives as a File of size 0 without a
+  // type whose reads fail.
+  const folder = !!file && file.size === 0 && !file.type;
+  const detail = cause ? ((cause.name ? cause.name + ": " : "") + (cause.message || String(cause))) : "";
+  return Object.assign(new Error(t(folder ? "error.folder" : "error.unreadable", { name: name })), {
+    help: t(folder ? "error.folder.help" : "error.unreadable.help"),
+    traceback: detail,
+    code: folder ? "folder" : "unreadable",
+  });
+}
+
+function tooLargeError(file) {
+  return Object.assign(new Error(t("error.toolarge.browser", {
+    name: file.name, size: formatBytes(file.size), limit: formatBytes(BROWSER_NOTE_LIMIT),
+  })), { help: t("error.toolarge.browser.help"), code: "too_large" });
 }
 
 function setEngineStatus() {
@@ -191,10 +322,23 @@ function populateTargets(source) {
   if (wanted) el.target.value = wanted;
 }
 
+/** "Downloaded 4.2 MB of 13.5 MB" while the engine loads in the background, else "". */
+function engineBytesText() {
+  const p = state.workerProgress;
+  if (state.engine === "server" || state.workerLoaded || !p || !(p.loaded > 0)) return "";
+  return p.total > 0
+    ? t("progress.engine.bytes", { loaded: formatBytes(p.loaded), total: formatBytes(p.total) })
+    : t("progress.engine.bytes.unknown", { loaded: formatBytes(p.loaded) });
+}
+
 function updateDirection() {
   const src = formatById(state.file ? sourceFormatOf(state.file.name) : null);
   const dst = formatById(el.target.value);
-  el.fileDirection.textContent = src && dst ? t("file.direction", { from: src.name, to: dst.name }) : "";
+  // a ZIP is classified by the engine: while it downloads (first use), say how far it is
+  const loading = engineBytesText();
+  el.fileDirection.textContent = state.classifying
+    ? t("batch.checking") + (loading ? " " + t("progress.engine.loading") + " " + loading : "")
+    : (src && dst ? t("file.direction", { from: src.name, to: dst.name }) : "");
   const group = dst ? TARGET_OPTIONS[dst.id] : null;
   for (const id of Object.values(TARGET_OPTIONS)) show($(id), id === group);
   show(el.optsNone, !!dst && !group);
@@ -212,13 +356,30 @@ function readOptions() {
   return options;
 }
 
+function batchReady() {
+  const s = state.summary;
+  return !!state.batch && !state.scanning && !!s && (s.estimate || s.itemCount > 0);
+}
+
 function updateConvertButton() {
-  el.convert.disabled = !state.file || state.busy || state.engine === "failed";
+  const ready = state.batch ? batchReady() : (!!state.file && !state.classifying);
+  el.convert.disabled = !ready || state.busy || state.engine === "failed";
+  el.convert.textContent = state.batch ? t("convert.batch") : t(state.last ? "convert.again" : "convert");
   // While a conversion runs the selected file must not change: its result would be shown
   // under another file's name (or with no file selected at all).
   el.reset.disabled = state.busy;
   el.choose.disabled = state.busy;
+  el.chooseFolder.disabled = state.busy;
   el.file.disabled = state.busy;
+  el.folder.disabled = state.busy;
+  el.includePdf.disabled = state.busy || !state.summary;
+  el.saveToDisk.disabled = state.busy;
+  // the target and its options apply to the whole run: changing them midway would re-plan
+  // the summary for another target while the batch goes on with the first one
+  el.target.disabled = state.busy;
+  el.pressure.disabled = state.busy;
+  el.simplify.disabled = state.busy;
+  for (const radio of document.querySelectorAll('input[name="paper"], input[name="pdf_ink"]')) radio.disabled = state.busy;
   el.dropzone.classList.toggle("busy", state.busy);
   el.dropzone.setAttribute("aria-disabled", state.busy ? "true" : "false");
 }
@@ -231,7 +392,10 @@ function setLanguage(lang) {
   setEngineStatus();
   renderSupported();
   if (state.file) describeFile(state.file);
+  if (state.batch) renderSummary();
   if (state.last) renderResult(state.last);
+  if (state.lastBatch) renderBatchResult(state.lastBatch);
+  updateConvertButton();
 }
 
 for (const code of LANGS) {
@@ -255,36 +419,175 @@ function describeFile(file) {
   show(el.fileInfo, true);
 }
 
-el.target.addEventListener("change", updateDirection);
+el.target.addEventListener("change", () => {
+  if (state.busy) return; // disabled while converting; the summary belongs to the running batch
+  updateDirection();
+  // the summary says which notes are copied and what every output is called
+  if (state.batch && state.engine !== "server") refreshSummary();
+  else if (state.batch) renderSummary();
+});
 
 function renderSupported() {
   const names = FORMATS.filter((f) => f.readable).map((f) => f.name);
   el.supported.textContent = t("app.supported", { list: names.join(", ") });
 }
 
-function acceptFile(file) {
-  if (state.busy) return;
+/** Forget the current selection, its summary and the results shown for it. */
+function clearSelection() {
   hideError();
   show(el.result, false);
+  show(el.batchResult, false);
+  show(el.fileError, false);
   state.last = null;
-  if (!file) return;
+  state.lastBatch = null;
+  state.file = null;
+  state.classifying = null;
+  if (state.batch && state.worker) state.worker.postMessage({ type: "release" });
+  state.batch = null;
+  state.summary = null;
+  state.scanning = false;
+  state.summarySeq += 1;
+  state.dropSeq += 1; // a folder still being walked no longer replaces what is chosen now
+  show(el.batch, false);
+  show(el.fileInfo, false);
+}
+
+function acceptFile(file) {
+  if (state.busy) return;
+  clearSelection();
+  if (!file) {
+    updateConvertButton();
+    return;
+  }
   if (!sourceFormatOf(file.name) && !containerExtensionOf(file.name)) {
-    state.file = null;
     show(el.fileInfo, false);
     el.fileError.textContent = t("file.badext", { list: readableExtensions().concat(CONTAINER_EXTENSIONS).join(", ") });
     show(el.fileError, true);
     updateConvertButton();
+    if (file.size === 0 && !file.type) probeFolder(file);
     return;
   }
-  show(el.fileError, false);
   state.file = file;
+  if (isZipName(file.name) && !sourceFormatOf(file.name)) classifyChosenZip(file);
   describeFile(file);
-  el.convert.textContent = t("convert");
   show(el.reset, true);
   updateConvertButton();
 }
 
-el.file.addEventListener("change", () => acceptFile(el.file.files && el.file.files[0]));
+/** A dropped folder without the entries API: its File reads fail. Say it is a folder. */
+function probeFolder(file) {
+  file.slice(0, 1).arrayBuffer().then(
+    () => {},
+    (e) => {
+      if (state.file || state.batch) return;
+      show(el.fileError, false);
+      const err = readError(file, e);
+      window.__gnnoteLastResult = { error: err.message, code: err.code };
+      showError(err.message, err.traceback, err.help);
+    }
+  );
+}
+
+/** Is the chosen .zip one note (today's flow) or an archive of notes (a batch)? */
+function classifyChosenZip(file) {
+  const promise = (async () => {
+    await state.engineDetected;
+    return state.engine === "server" ? classifyViaServer(file) : classifyViaWorker(file);
+  })();
+  state.classifying = promise;
+  promise.then(
+    (kind) => {
+      if (state.file !== file || state.classifying !== promise) return;
+      state.classifying = null;
+      if (kind === "archive") {
+        acceptBatch({ kind: "zip", name: file.name, file: file });
+        return;
+      }
+      describeFile(file);
+      updateConvertButton();
+    },
+    (e) => {
+      if (state.file !== file || state.classifying !== promise) return;
+      state.classifying = null;
+      clearSelection();
+      updateConvertButton();
+      const err = e && e.code === "unreadable" ? readError(file, e) : e;
+      window.__gnnoteLastResult = { error: err.message, code: err.code || "error" };
+      showError(err.message, err.traceback || "", err.help || "");
+    }
+  );
+}
+
+/** Several files, a folder or a ZIP archive of notes: show what a batch would do. */
+function acceptBatch(selection) {
+  if (state.busy) return;
+  clearSelection();
+  selection.token = ++state.seq;
+  selection.size = selection.kind === "zip"
+    ? selection.file.size
+    : selection.files.reduce((sum, f) => sum + f.size, 0);
+  state.batch = selection;
+  state.pdfCount = 0;
+  el.includePdf.checked = false;
+  el.saveToDisk.checked = canSaveToDisk() && selection.size > DISK_SUGGESTED;
+  populateTargets(null);
+  updateDirection();
+  show(el.batch, true);
+  show(el.reset, true);
+  renderSummary();
+  updateConvertButton();
+  refreshSummary();
+}
+
+/** Files from the file input or a drop: one file keeps today's flow, several make a batch. */
+function acceptFiles(files, paths, name, notes) {
+  const list = Array.from(files || []);
+  if (!list.length) return;
+  if (list.length === 1 && !paths) {
+    acceptFile(list[0]);
+    return;
+  }
+  acceptBatch({
+    kind: "files",
+    name: name || "",
+    files: list,
+    paths: paths || list.map((f) => f.name),
+    notes: notes || [],
+  });
+}
+
+el.file.addEventListener("change", () => {
+  const files = Array.from(el.file.files || []);
+  el.file.value = ""; // choosing the same file again fires "change" again
+  acceptFiles(files);
+});
+
+el.folder.addEventListener("change", () => {
+  const files = Array.from(el.folder.files || []);
+  el.folder.value = "";
+  if (!files.length) {
+    if (state.busy) return;
+    clearSelection();
+    el.fileError.textContent = t("drop.empty");
+    show(el.fileError, true);
+    updateConvertButton();
+    return;
+  }
+  const paths = files.map((f) => f.webkitRelativePath || f.name);
+  acceptFiles(files, paths, commonFolder(paths));
+});
+
+/** The first folder of every path when they all share it ("Notes/..." -> "Notes"), else "". */
+function commonFolder(paths) {
+  let first = null;
+  for (const p of paths) {
+    const parts = String(p).split("/");
+    if (parts.length < 2) return "";
+    if (first === null) first = parts[0];
+    else if (parts[0] !== first) return "";
+  }
+  return first || "";
+}
 
 function openPicker(ev) {
   if (ev) ev.preventDefault();
@@ -295,11 +598,18 @@ el.choose.addEventListener("click", (ev) => {
   ev.stopPropagation();
   openPicker(ev);
 });
+el.chooseFolder.addEventListener("click", (ev) => {
+  ev.stopPropagation();
+  ev.preventDefault();
+  if (state.busy) return;
+  el.folder.click();
+});
 el.dropzone.addEventListener("click", (ev) => {
-  if (ev.target === el.file) return;
+  if (ev.target === el.file || ev.target === el.folder) return;
   openPicker(ev);
 });
 el.dropzone.addEventListener("keydown", (ev) => {
+  if (ev.target !== el.dropzone) return; // the buttons inside handle their own keys
   if (ev.key === "Enter" || ev.key === " ") openPicker(ev);
 });
 
@@ -316,27 +626,334 @@ el.dropzone.addEventListener("keydown", (ev) => {
 el.dropzone.addEventListener("drop", (ev) => {
   ev.preventDefault();
   el.dropzone.classList.remove("dragover");
-  const files = ev.dataTransfer && ev.dataTransfer.files;
-  if (files && files.length) acceptFile(files[0]);
+  if (state.busy) return;
+  const dt = ev.dataTransfer;
+  if (!dt) return;
+  // The entries must be taken now: the DataTransfer is emptied when the event ends.
+  const items = Array.from(dt.items || []).filter((i) => i.kind === "file");
+  const entries = items.map((i) => (typeof i.webkitGetAsEntry === "function" ? i.webkitGetAsEntry() : null));
+  const files = Array.from(dt.files || []);
+  handleDrop(entries, files);
 });
 // Dropping anywhere else on the page must not navigate away from the app.
 window.addEventListener("dragover", (ev) => ev.preventDefault());
 window.addEventListener("drop", (ev) => ev.preventDefault());
 
+/** A drop: one file keeps today's flow; folders are walked (never read as a file). */
+function handleDrop(entries, files) {
+  const known = entries.filter(Boolean);
+  if (!known.length || known.length !== entries.length || !known.some((e) => e.isDirectory)) {
+    acceptFiles(files);
+    return;
+  }
+  clearSelection();
+  const seq = state.dropSeq;
+  updateConvertButton(); // nothing is selected while the folder is walked
+  show(el.batch, true);
+  for (const node of [el.batchFormats, el.batchCopy, el.batchPdf, el.batchSkipped, el.batchNotes,
+    el.batchNotesLang, el.batchList, el.batchDisk, el.batchLarge]) show(node, false);
+  el.batchName.textContent = "";
+  el.batchStatus.textContent = t("batch.scanning");
+  collectEntries(known).then(
+    (found) => {
+      // a file chosen, another drop or Reset meanwhile replaced this folder
+      if (state.busy || seq !== state.dropSeq) return;
+      if (!found.files.length) {
+        clearSelection();
+        el.fileError.textContent = t("drop.empty");
+        show(el.fileError, true);
+        updateConvertButton();
+        return;
+      }
+      const notes = [];
+      if (found.truncated) notes.push(t("drop.truncated", { n: DROP_MAX_FILES }));
+      if (found.failed.length) notes.push(t("drop.failed", { n: found.failed.length, name: found.failed[0] }));
+      const dirs = known.filter((e) => e.isDirectory);
+      const name = known.length === 1 ? known[0].name : (dirs.length === 1 && commonFolder(found.paths)) || "";
+      acceptFiles(found.files, found.paths, name, notes);
+    },
+    (e) => {
+      if (state.busy || seq !== state.dropSeq) return;
+      clearSelection();
+      updateConvertButton();
+      showError(t("error.batch", { error: e && e.message ? e.message : String(e) }));
+    }
+  );
+}
+
+function readDirectory(entry) {
+  const reader = entry.createReader();
+  return new Promise((resolve, reject) => {
+    const all = [];
+    const next = () => reader.readEntries((batch) => {
+      if (!batch.length) {
+        resolve(all);
+        return;
+      }
+      all.push(...batch);
+      next();
+    }, reject);
+    next();
+  });
+}
+
+function entryFile(entry) {
+  return new Promise((resolve, reject) => entry.file(resolve, reject));
+}
+
+/** Walk dropped entries (FileSystemDirectoryEntry recursion) into Files and relative paths. */
+async function collectEntries(roots) {
+  const found = { files: [], paths: [], failed: [], truncated: false };
+  const stack = roots.slice().reverse().map((entry) => ({ entry: entry, depth: 0 }));
+  while (stack.length) {
+    const { entry, depth } = stack.pop();
+    const path = String(entry.fullPath || entry.name || "").replace(/^\/+/, "");
+    if (entry.isFile) {
+      if (found.files.length >= DROP_MAX_FILES) {
+        found.truncated = true;
+        break;
+      }
+      try {
+        found.files.push(await entryFile(entry));
+        found.paths.push(path || entry.name);
+      } catch (e) {
+        found.failed.push(path || entry.name);
+      }
+    } else if (entry.isDirectory) {
+      if (depth >= DROP_MAX_DEPTH) {
+        found.truncated = true;
+        continue;
+      }
+      let children;
+      try {
+        children = await readDirectory(entry);
+      } catch (e) {
+        found.failed.push((path || entry.name) + "/");
+        continue;
+      }
+      children.sort((a, b) => (a.name < b.name ? 1 : a.name > b.name ? -1 : 0));
+      for (const child of children) stack.push({ entry: child, depth: depth + 1 });
+    }
+  }
+  return found;
+}
+
 el.reset.addEventListener("click", () => {
   if (state.busy) return;
-  state.file = null;
-  state.last = null;
+  clearSelection();
   el.file.value = "";
-  show(el.fileInfo, false);
-  show(el.fileError, false);
-  show(el.result, false);
+  el.folder.value = "";
   show(el.reset, false);
-  hideError();
-  el.convert.textContent = t("convert");
   populateTargets(null);
   updateDirection();
   updateConvertButton();
+});
+
+// ---------- batch summary ----------
+
+/** What the batch would do: gnnote.batch.inspect in the worker, or a names-only estimate. */
+async function refreshSummary() {
+  const sel = state.batch;
+  if (!sel) return;
+  const seq = ++state.summarySeq;
+  state.scanning = true;
+  updateConvertButton();
+  try {
+    await state.engineDetected;
+    if (state.engine !== "server" && !state.workerLoaded && !state.summary) {
+      el.batchStatus.textContent = t("progress.engine.loading");
+    }
+    const summary = state.engine === "server"
+      ? estimateSummary(sel)
+      : await inspectViaWorker(sel, el.target.value || null, el.includePdf.checked);
+    if (seq !== state.summarySeq || state.batch !== sel) return;
+    state.summary = summary;
+    if (!summary.estimate) {
+      state.pdfCount = summary.includePdf ? (summary.counts.pdf || 0) : summary.pdfSkipped;
+    }
+    renderSummary();
+  } catch (e) {
+    if (seq !== state.summarySeq || state.batch !== sel) return;
+    const err = batchError(e, sel);
+    clearSelection();
+    window.__gnnoteLastResult = { error: err.message, code: err.code || "error" };
+    showError(err.message, err.traceback || "", err.help || "");
+  } finally {
+    if (seq === state.summarySeq) {
+      state.scanning = false;
+      updateConvertButton();
+    }
+  }
+}
+
+/** A translated error for a batch that could not be opened or run. */
+function batchError(e, sel) {
+  if (e && e.translated) return e;
+  const code = e && e.code;
+  const name = sel ? (sel.kind === "zip" ? sel.file.name : sel.name || t("batch.selection")) : "";
+  const detail = e && e.message ? e.message : String(e);
+  const traceback = (e && e.traceback) || detail;
+  if (code === "unreadable") {
+    return Object.assign(readError(sel && sel.kind === "zip" ? sel.file : { name: name, size: 1 }, e), { traceback: traceback });
+  }
+  if (code === "invalid" && sel && sel.kind === "zip") {
+    return Object.assign(new Error(t("error.batch.invalid", { name: name })), { traceback: traceback, code: code });
+  }
+  if (code === "budget") {
+    return Object.assign(new Error(t("error.batch.budget", { name: name, error: detail })), { traceback: traceback, code: code });
+  }
+  if (code === "output") {
+    return Object.assign(new Error(t("error.batch.output", { error: detail })), { traceback: traceback, code: code });
+  }
+  return Object.assign(new Error(t("error.batch", { error: detail })), { traceback: traceback, code: code || "error", help: e && e.help });
+}
+
+/** The server engine has no summary call: count the chosen files by their extension. */
+function estimateSummary(sel) {
+  if (sel.kind === "zip") return { estimate: true, zip: true };
+  const counts = {};
+  const folders = new Set();
+  let pdf = 0;
+  for (const path of sel.paths) {
+    const slash = path.lastIndexOf("/");
+    folders.add(slash >= 0 ? path.slice(0, slash) : "");
+    const fmt = sourceFormatOf(path);
+    if (fmt === "pdf") pdf += 1;
+    else if (fmt) counts[fmt] = (counts[fmt] || 0) + 1;
+  }
+  state.pdfCount = pdf;
+  return { estimate: true, zip: false, fileCount: sel.paths.length, folders: folders.size, counts: counts };
+}
+
+function formatCounts(counts, names) {
+  return Object.entries(counts || {})
+    .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1))
+    .map(([id, n]) => ((names && names[id]) || (formatById(id) || { name: id }).name) + " " + n)
+    .join(" · ");
+}
+
+function renderSummary() {
+  const sel = state.batch;
+  if (!sel) return;
+  const s = state.summary;
+  el.batchName.textContent = sel.kind === "zip"
+    ? t("file.selected", { name: sel.file.name, size: formatBytes(sel.size) })
+    : sel.name
+      ? t("batch.files", { name: sel.name, count: sel.files.length, size: formatBytes(sel.size) })
+      : t("batch.files.unnamed", { count: sel.files.length, size: formatBytes(sel.size) });
+  for (const node of [el.batchFormats, el.batchCopy, el.batchSkipped, el.batchNotes, el.batchNotesLang,
+    el.batchList]) show(node, false);
+  const notes = (sel.notes || []).slice();
+  let english = 0; // planning notes of the converter (English)
+  if (!s) {
+    const loading = engineBytesText();
+    el.batchStatus.textContent = loading ? t("progress.engine.loading") + " " + loading : t("batch.scanning");
+    show(el.batchPdf, false);
+  } else if (s.estimate) {
+    el.batchStatus.textContent = s.zip
+      ? t("batch.server.zip")
+      : (s.folders > 1 ? t("batch.server.folders", { folders: s.folders }) + " " : "") + t("batch.server");
+    const formats = formatCounts(s.counts);
+    el.batchFormats.textContent = formats;
+    show(el.batchFormats, !!formats);
+    show(el.batchPdf, s.zip || state.pdfCount > 0);
+    el.includePdfLabel.textContent = s.zip ? t("batch.pdf.any") : t("batch.pdf", { n: state.pdfCount });
+  } else {
+    let status = s.itemCount > 0 ? tn("batch.found", s.itemCount) : t("batch.none");
+    if (s.itemCount > 0 && s.folders > 1) status += " " + tn("batch.infolders", s.folders);
+    el.batchStatus.textContent = s.itemCount > 0 ? status + "." : status;
+    const formats = formatCounts(s.counts, s.formats);
+    el.batchFormats.textContent = formats;
+    show(el.batchFormats, !!formats);
+    const target = formatById(s.target);
+    if (s.actions.copy > 0 && target) {
+      el.batchCopy.textContent = t("batch.copy", { format: target.name, n: s.actions.copy });
+      show(el.batchCopy, true);
+    }
+    show(el.batchPdf, state.pdfCount > 0 || el.includePdf.checked);
+    el.includePdfLabel.textContent = t("batch.pdf", { n: state.pdfCount });
+    const others = Object.entries(s.skipped || {}).filter(([ext]) => ext !== ".pdf");
+    const otherCount = others.reduce((sum, [, n]) => sum + n, 0);
+    if (otherCount > 0) {
+      others.sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1));
+      const list = others.slice(0, 6).map(([ext, n]) => (ext || t("batch.skipped.noext")) + " " + n).join(", ") + (others.length > 6 ? ", …" : "");
+      el.batchSkipped.textContent = t("batch.skipped", { n: otherCount, list: list });
+      show(el.batchSkipped, true);
+    }
+    for (const note of s.notes || []) notes.push(note);
+    english = (s.notes || []).length;
+    renderItems(el.batchItems, s.items, (item) => summaryRow(item), t("batch.list.more", { n: Math.max(0, s.items.length - LIST_LIMIT) }));
+    el.batchListSummary.textContent = t("batch.list", { n: s.itemCount });
+    show(el.batchList, s.itemCount > 0);
+  }
+  show(el.batchDisk, canSaveToDisk() && (!s || s.estimate || s.itemCount > 0));
+  el.batchNotes.textContent = "";
+  for (const note of notes) {
+    const li = document.createElement("li");
+    li.textContent = note;
+    el.batchNotes.appendChild(li);
+  }
+  show(el.batchNotes, notes.length > 0);
+  show(el.batchNotesLang, english > 0 && currentLang() !== "en");
+  renderLargeWarning();
+}
+
+/**
+ * A large selection whose ZIP can only be kept in memory (Blob parts) may not fit the
+ * browser's blob storage: say so before converting, with what to do instead.
+ */
+function renderLargeWarning() {
+  const sel = state.batch;
+  const s = state.summary;
+  const disk = canSaveToDisk();
+  // the output is about the size of the notes converted or copied (skipped files do not count)
+  const size = sel ? (s && !s.estimate ? s.totalBytes : sel.size) : 0;
+  const large = !!sel && size > LARGE_IN_MEMORY && state.engine !== "server" && !(disk && el.saveToDisk.checked);
+  if (large) {
+    el.batchLarge.textContent = t("batch.large", { size: formatBytes(size) }) + " " +
+      t(disk ? "batch.large.disk" : "batch.large.nodisk");
+  }
+  show(el.batchLarge, large);
+}
+
+el.saveToDisk.addEventListener("change", renderLargeWarning);
+
+/** Straight to disk: only in the browser engine and where the File System Access API exists. */
+function canSaveToDisk() {
+  return state.engine !== "server" && typeof window.showSaveFilePicker === "function";
+}
+
+/** Fill a list with at most LIST_LIMIT rows built by makeRow (the rest are counted). */
+function renderItems(list, items, makeRow, moreText) {
+  list.textContent = "";
+  const shown = items.slice(0, LIST_LIMIT);
+  for (const item of shown) list.appendChild(makeRow(item));
+  if (items.length > shown.length) {
+    const li = document.createElement("li");
+    li.className = "item more";
+    li.textContent = moreText;
+    list.appendChild(li);
+  }
+}
+
+function summaryRow(item) {
+  const li = document.createElement("li");
+  li.className = "item";
+  const path = document.createElement("span");
+  path.className = "item-path";
+  path.textContent = item.path;
+  const meta = document.createElement("span");
+  meta.className = "item-meta";
+  meta.textContent = (item.formatName || item.format) + " → " + item.output;
+  li.append(path, meta);
+  if (item.action === "copy") li.classList.add("copy");
+  return li;
+}
+
+el.includePdf.addEventListener("change", () => {
+  if (!state.batch) return;
+  if (state.engine === "server") renderSummary();
+  else refreshSummary();
 });
 
 // ---------- engine detection ----------
@@ -379,7 +996,7 @@ function startWorker() {
   const worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
   state.worker = worker;
   state.workerReady = new Promise((resolve, reject) => {
-    const pending = new Map(); // id -> {resolve, reject}
+    const pending = new Map(); // id -> {resolve, reject, onEvent?}
     worker.__pending = pending;
     worker.onmessage = (event) => {
       const msg = event.data || {};
@@ -387,6 +1004,7 @@ function startWorker() {
         onWorkerProgress(msg);
       } else if (msg.type === "ready") {
         state.workerProgress = null;
+        state.workerLoaded = true;
         resolve(msg);
       } else if (msg.type === "done") {
         const p = pending.get(msg.id);
@@ -402,8 +1020,12 @@ function startWorker() {
         const p = pending.get(msg.id);
         if (p) {
           pending.delete(msg.id);
-          p.reject(Object.assign(new Error(msg.message), { traceback: msg.traceback }));
+          p.reject(Object.assign(new Error(msg.message), { traceback: msg.traceback, code: msg.code, reads: msg.reads }));
         }
+      } else {
+        // batch-start, batch-progress and chunk messages of a running request
+        const p = pending.get(msg.id);
+        if (p && p.onEvent) p.onEvent(msg);
       }
     };
     worker.onerror = (ev) => {
@@ -421,10 +1043,59 @@ function startWorker() {
   return state.workerReady;
 }
 
+/** Drop the worker (a failed start, or "stop now" during a batch); the next use starts a new one. */
+function dropWorker(reason) {
+  const worker = state.worker;
+  state.worker = null;
+  state.workerReady = null;
+  state.workerProgress = null;
+  state.workerLoaded = false;
+  if (!worker) return;
+  try {
+    worker.terminate();
+  } catch (e) {
+    /* ignore */
+  }
+  if (worker.__pending) {
+    for (const p of worker.__pending.values()) p.reject(reason || new Error("stopped"));
+    worker.__pending.clear();
+  }
+}
+
+/** Start (or reuse) the worker; a translated error when the engine cannot be loaded. */
+async function readyWorker() {
+  try {
+    await startWorker();
+  } catch (e) {
+    // drop the broken worker so the next click starts a fresh one
+    dropWorker();
+    throw Object.assign(new Error(t("error.engine", { error: e.message.split("\n")[0] })), {
+      traceback: e.message,
+      help: t("error.engine.help"),
+      translated: true,
+    });
+  }
+  return state.worker;
+}
+
+/** Post a request to the worker; resolves with its "done" message. */
+function workerRequest(worker, msg, transfer, onEvent) {
+  const done = new Promise((resolve, reject) => {
+    worker.__pending.set(msg.id, { resolve: resolve, reject: reject, onEvent: onEvent });
+  });
+  worker.postMessage(msg, transfer || []);
+  return done;
+}
+
 function onWorkerProgress(msg) {
   if (!state.busy && state.workerReady) {
-    // engine warming up in the background: only show once the user converts
+    // engine warming up in the background: only show once the user converts, or while a
+    // chosen ZIP or folder waits for it (classification, the summary)
     state.workerProgress = msg;
+    if (msg.stage === "engine" || msg.stage === "package") {
+      if (state.classifying) updateDirection();
+      else if (state.batch && !state.summary) renderSummary();
+    }
     return;
   }
   renderEngineProgress(msg);
@@ -449,6 +1120,7 @@ async function detectEngine() {
       if (j && j.ok === true) {
         state.engine = "server";
         state.maxUpload = typeof j.maxUpload === "number" && j.maxUpload > 0 ? j.maxUpload : 0;
+        state.maxBatchUpload = typeof j.maxBatchUpload === "number" && j.maxBatchUpload > 0 ? j.maxBatchUpload : 0;
         setEngineStatus();
         updateConvertButton();
         return;
@@ -466,7 +1138,7 @@ async function detectEngine() {
   });
 }
 
-// ---------- conversion ----------
+// ---------- one note ----------
 
 async function convertViaServer(file, options) {
   if (state.maxUpload && file.size > state.maxUpload) {
@@ -484,10 +1156,17 @@ async function convertViaServer(file, options) {
   if (options.pdf_ink) q.set("pdf_ink", options.pdf_ink);
   const form = new FormData();
   form.append("file", file, file.name);
-  const r = await fetch(new URL("api/convert?" + q.toString(), location.href).href, {
-    method: "POST",
-    body: form,
-  });
+  let r;
+  try {
+    r = await fetch(new URL("api/convert?" + q.toString(), location.href).href, {
+      method: "POST",
+      body: form,
+    });
+  } catch (e) {
+    // the browser could not read the file to send it (or the server is gone)
+    if (e && (e.name === "NotReadableError" || e.name === "NotFoundError")) throw readError(file, e);
+    throw e;
+  }
   if (!r.ok) {
     let text = "";
     try {
@@ -511,20 +1190,7 @@ async function convertViaServer(file, options) {
   } catch (e) {
     stats = {};
   }
-  let name = null;
-  const cd = r.headers.get("Content-Disposition") || "";
-  const star = /filename\*=UTF-8''([^;]+)/i.exec(cd);
-  const plain = /filename="?([^";]+)"?/i.exec(cd);
-  if (star) name = decodeURIComponent(star[1]);
-  else if (plain) name = plain[1];
-  const hinted = r.headers.get("X-GnNote-Filename");
-  if (!name && hinted) {
-    try {
-      name = decodeURIComponent(hinted);
-    } catch (e) {
-      name = hinted;
-    }
-  }
+  let name = responseFilename(r);
   const src = r.headers.get("X-GnNote-Source-Format") || sourceFormatOf(file.name);
   const srcFmt = formatById(src);
   const target = options.target || (srcFmt && srcFmt.defaultTarget) || "notability";
@@ -537,6 +1203,28 @@ async function convertViaServer(file, options) {
     sourceFormat: src,
     targetFormat: target,
   };
+}
+
+/** The download name a server response gives (Content-Disposition, then X-GnNote-Filename). */
+function responseFilename(headers) {
+  const get = (key) => (typeof headers.getResponseHeader === "function"
+    ? headers.getResponseHeader(key)
+    : headers.headers.get(key));
+  let name = null;
+  const cd = get("Content-Disposition") || "";
+  const star = /filename\*=UTF-8''([^;]+)/i.exec(cd);
+  const plain = /filename="?([^";]+)"?/i.exec(cd);
+  if (star) name = decodeURIComponent(star[1]);
+  else if (plain) name = plain[1];
+  const hinted = get("X-GnNote-Filename");
+  if (!name && hinted) {
+    try {
+      name = decodeURIComponent(hinted);
+    } catch (e) {
+      name = hinted;
+    }
+  }
+  return name;
 }
 
 function swapExtension(name, target) {
@@ -552,35 +1240,21 @@ function swapExtension(name, target) {
 }
 
 async function convertViaWorker(file, options) {
+  if (file.size > BROWSER_NOTE_LIMIT) throw tooLargeError(file);
   if (state.workerProgress) renderEngineProgress(state.workerProgress);
   else setProgress(t("progress.engine.loading"));
-  try {
-    await startWorker();
-  } catch (e) {
-    // drop the broken worker so the next click starts a fresh one
-    try {
-      state.worker.terminate();
-    } catch (e2) {
-      /* ignore */
-    }
-    state.worker = null;
-    state.workerReady = null;
-    state.workerProgress = null;
-    throw Object.assign(new Error(t("error.engine", { error: e.message.split("\n")[0] })), {
-      traceback: e.message,
-      help: t("error.engine.help"),
-    });
-  }
+  const worker = await readyWorker();
   setProgress(t("progress.reading"));
-  const buffer = await file.arrayBuffer();
+  let buffer;
+  try {
+    buffer = await file.arrayBuffer();
+  } catch (e) {
+    // NotReadableError / NotFoundError: a cloud placeholder, a moved or changed file, a folder
+    throw readError(file, e);
+  }
   setProgress(t("progress.converting", { name: file.name }));
   const id = ++state.seq;
-  const worker = state.worker;
-  const done = new Promise((resolve, reject) => {
-    worker.__pending.set(id, { resolve: resolve, reject: reject });
-  });
-  worker.postMessage({ type: "convert", id: id, name: file.name, buffer: buffer, options: options }, [buffer]);
-  const msg = await done;
+  const msg = await workerRequest(worker, { type: "convert", id: id, name: file.name, buffer: buffer, options: options }, [buffer]);
   const mime = MIME_TYPES[msg.targetFormat] || "application/octet-stream";
   return {
     name: msg.name,
@@ -591,6 +1265,573 @@ async function convertViaWorker(file, options) {
     targetFormat: msg.targetFormat,
   };
 }
+
+// ---------- ZIP classification ----------
+
+async function classifyViaWorker(file) {
+  const worker = await readyWorker();
+  const msg = await workerRequest(worker, { type: "classify", id: ++state.seq, file: file, name: file.name });
+  return msg.kind;
+}
+
+/**
+ * Where a ZIP's central directory starts (end records parsed from the file's last 64 KB,
+ * ZIP64 included), so the server can classify it from the head and the tail alone.
+ */
+async function zipDirectoryStart(file) {
+  const size = file.size;
+  const tailLen = Math.min(size, 65536 + 22);
+  const tail = new DataView(await file.slice(size - tailLen).arrayBuffer());
+  let eocd = -1;
+  for (let i = tailLen - 22; i >= 0; i--) {
+    if (tail.getUint32(i, true) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) return null;
+  let cdSize = tail.getUint32(eocd + 12, true);
+  let cdOffset = tail.getUint32(eocd + 16, true);
+  let end = size - tailLen + eocd;
+  if (eocd >= 20 && tail.getUint32(eocd - 20, true) === 0x07064b50) {
+    const z64 = Number(tail.getBigUint64(eocd - 12, true));
+    if (z64 >= 0 && z64 + 56 <= size) {
+      const rec = new DataView(await file.slice(z64, z64 + 56).arrayBuffer());
+      if (rec.getUint32(0, true) === 0x06064b50) {
+        cdSize = Number(rec.getBigUint64(40, true));
+        cdOffset = Number(rec.getBigUint64(48, true));
+        end = z64;
+      }
+    }
+  }
+  return { size: cdSize, start: Math.max(0, Math.min(cdOffset, end - cdSize)) };
+}
+
+async function classifyViaServer(file) {
+  const HEAD = 64 * 1024;
+  let dir;
+  try {
+    dir = await zipDirectoryStart(file);
+  } catch (e) {
+    throw readError(file, e);
+  }
+  if (!dir) return "note"; // not a ZIP: the single-file path says what it is
+  if (dir.size > 64 * 1024 * 1024) return "archive"; // the batch reports the budget
+  const size = file.size;
+  let tailOffset = Math.max(0, Math.min(dir.start, size - (65536 + 22 + 76)));
+  if (tailOffset <= HEAD) tailOffset = size; // small: the head is the whole file
+  const head = file.slice(0, Math.min(size, tailOffset === size ? size : HEAD));
+  const form = new FormData();
+  form.append("head", head, "head");
+  form.append("tail", file.slice(tailOffset), "tail");
+  const q = new URLSearchParams({ name: file.name, size: String(size), tail_offset: String(tailOffset) });
+  let r;
+  try {
+    r = await fetch(new URL("api/classify?" + q.toString(), location.href).href, { method: "POST", body: form });
+  } catch (e) {
+    if (e && (e.name === "NotReadableError" || e.name === "NotFoundError")) throw readError(file, e);
+    return "note";
+  }
+  if (!r.ok) return "note"; // an older server without api/classify: today's single-file path
+  const j = await r.json().catch(() => null);
+  return j && j.kind === "archive" ? "archive" : "note";
+}
+
+// ---------- batches ----------
+
+/**
+ * The page's language, then the browser's: a ZIP archive made by Windows' "Compressed folder"
+ * holds names in the system's DOS code page (852 for Slovak, 866 for Ukrainian) without saying
+ * so, and the converter prefers the code pages of these languages when it reads them.
+ */
+function nameLanguages() {
+  const browser = Array.from(navigator.languages || (navigator.language ? [navigator.language] : []));
+  return [currentLang(), ...browser].map(String).slice(0, 16);
+}
+
+function workerInput(sel) {
+  return sel.kind === "zip"
+    ? { kind: "zip", name: sel.file.name, file: sel.file, languages: nameLanguages() }
+    : { kind: "files", name: sel.name, files: sel.files, paths: sel.paths, languages: nameLanguages() };
+}
+
+async function inspectViaWorker(sel, target, includePdf) {
+  const worker = await readyWorker();
+  const msg = await workerRequest(worker, {
+    type: "inspect",
+    id: ++state.seq,
+    token: sel.token,
+    input: workerInput(sel),
+    target: target,
+    includePdf: includePdf,
+    maxItemBytes: BROWSER_NOTE_LIMIT,
+  });
+  return Object.assign(msg.summary, { reads: msg.reads }); // the read spy of tests/e2e/run.js
+}
+
+/** The download name the converter gives a batch: "<folder or ZIP name> (<Target app>).zip". */
+function batchFilename(name, target) {
+  let base = String(name || "").replace(/\\/g, "/").replace(/\/+$/, "").split("/").pop() || "notes";
+  if (isZipName(base)) base = withoutZip(base) || "notes";
+  const fmt = formatById(target);
+  return base + " (" + (fmt ? fmt.name : "converted") + ").zip";
+}
+
+function progressText(done, total, path, status) {
+  if (status === "converting" || status === "copying") {
+    return t(status === "copying" ? "batch.progress.copying" : "batch.progress.converting", {
+      i: done + 1, total: total, path: path,
+    });
+  }
+  return null;
+}
+
+async function batchViaWorker(sel, options, includePdf, disk) {
+  const worker = await readyWorker();
+  const id = ++state.seq;
+  const run = { kind: "browser", id: id, worker: worker, stopping: false, done: 0, total: 0 };
+  state.run = run;
+  show(el.progressActions, true);
+  el.cancel.textContent = t("batch.cancel");
+  setBatchProgress(t("batch.scanning"), 0, 0);
+  const parts = [];
+  let written = 0;
+  let onDisk = 0;
+  let writing = Promise.resolve();
+  let writeError = null;
+  const onEvent = (msg) => {
+    if (msg.type === "chunk") {
+      written += msg.size;
+      if (disk) {
+        const buffer = msg.buffer;
+        const size = msg.size;
+        writing = writing
+          .then(() => (writeError ? null : disk.writable.write(buffer)))
+          .then(() => {
+            onDisk += size;
+            worker.postMessage({ type: "written", id: id, bytes: onDisk }); // backpressure
+          })
+          .catch((e) => {
+            if (!writeError) {
+              writeError = e;
+              worker.postMessage({ type: "cancel", id: id }); // nothing more can be saved
+            }
+          });
+      } else {
+        parts.push(msg.blob); // Blob parts, never one big ArrayBuffer
+      }
+    } else if (msg.type === "batch-start") {
+      run.total = msg.total;
+      setBatchProgress(t("batch.scanning"), 0, msg.total, run.stopping ? t("batch.cancelling") : "");
+    } else if (msg.type === "batch-progress") {
+      run.done = msg.done;
+      run.total = msg.total;
+      const text = progressText(msg.done, msg.total, msg.path, msg.status);
+      if (text) run.message = text;
+      setBatchProgress(run.message || "", msg.done, msg.total, run.stopping ? t("batch.cancelling") : "");
+    }
+  };
+  const msg = await workerRequest(worker, {
+    type: "batch",
+    id: id,
+    token: sel.token,
+    input: workerInput(sel),
+    options: options,
+    includePdf: includePdf,
+    maxItemBytes: BROWSER_NOTE_LIMIT,
+    chunks: disk ? "buffers" : "blobs",
+  }, [], onEvent);
+  setBatchProgress(t("batch.progress.finishing"), run.total, run.total);
+  await writing;
+  if (writeError) throw Object.assign(new Error(writeError.message || String(writeError)), { code: "output" });
+  if (disk) await disk.writable.close();
+  const blob = disk ? null : new Blob(parts, { type: "application/zip" });
+  if (blob) await checkBlob(parts, blob, written);
+  parts.length = 0;
+  return {
+    name: msg.filename,
+    blob: blob,
+    size: written,
+    savedToDisk: disk ? disk.name : null,
+    result: msg.result,
+    reads: msg.reads,
+  };
+}
+
+/**
+ * Make sure the browser really kept the ZIP built from Blob parts: when its blob storage runs
+ * out (a private window keeps blobs in memory only, with a limit) a Blob exists but cannot
+ * be read, and its download fails later without a word.  Reading the last byte of every part
+ * and the end record of the ZIP (its last 22 bytes) is cheap and fails then.
+ */
+async function checkBlob(parts, blob, expected) {
+  let ok = blob.size === expected;
+  let detail = ok ? "" : "the ZIP is " + blob.size + " bytes, " + expected + " were written";
+  if (ok) {
+    try {
+      for (const part of parts) {
+        if (part.size > 0) await part.slice(part.size - 1).arrayBuffer();
+      }
+      const end = new DataView(await blob.slice(Math.max(0, blob.size - 22)).arrayBuffer());
+      ok = end.byteLength === 22 && end.getUint32(0, true) === 0x06054b50;
+      if (!ok) detail = "the end of the ZIP is missing";
+    } catch (e) {
+      ok = false;
+      detail = (e && e.name ? e.name + ": " : "") + (e && e.message ? e.message : String(e));
+    }
+  }
+  if (ok) return;
+  throw Object.assign(new Error(t("error.batch.blob", { size: formatBytes(expected) })), {
+    help: t(canSaveToDisk() ? "error.batch.blob.help.disk" : "error.batch.blob.help"),
+    traceback: detail,
+    code: "output",
+    translated: true,
+  });
+}
+
+/** POST api/batch with an upload progress bar (XMLHttpRequest reports it; fetch does not). */
+async function batchViaServer(sel, options, includePdf) {
+  if (state.maxBatchUpload && sel.size > state.maxBatchUpload) {
+    throw Object.assign(new Error(t("error.toolarge", { size: formatBytes(sel.size), limit: formatBytes(state.maxBatchUpload) })), { translated: true });
+  }
+  const q = new URLSearchParams({
+    paper: options.paper,
+    pressure: options.pressure ? "true" : "false",
+    simplify: String(options.simplify),
+    include_pdf: includePdf ? "true" : "false",
+    name: sel.kind === "zip" ? sel.file.name : (sel.name || "notes"), // as the browser engine names it
+    lang: nameLanguages().join(","),
+  });
+  if (options.target) q.set("to", options.target);
+  if (options.pdf_ink) q.set("pdf_ink", options.pdf_ink);
+  const form = new FormData();
+  if (sel.kind === "zip") form.append("file", sel.file, sel.file.name);
+  else sel.files.forEach((f, i) => form.append("file", f, sel.paths[i])); // the filename is the relative path
+  const xhr = new XMLHttpRequest();
+  const run = { kind: "server", xhr: xhr, stopping: false };
+  state.run = run;
+  show(el.progressActions, true);
+  // the server sends the ZIP only when it is done: stopping keeps nothing (it stops too)
+  el.cancel.textContent = t("batch.cancel.server");
+  setBatchProgress(t("batch.progress.uploading", { loaded: formatBytes(0), total: formatBytes(sel.size) }), 0, sel.size);
+  const response = await new Promise((resolve, reject) => {
+    xhr.open("POST", new URL("api/batch?" + q.toString(), location.href).href);
+    xhr.responseType = "blob";
+    xhr.upload.onprogress = (ev) => {
+      const total = ev.lengthComputable ? ev.total : sel.size;
+      if (ev.loaded >= total) setBatchProgress(t("batch.progress.server"), 0, 0);
+      else setBatchProgress(t("batch.progress.uploading", { loaded: formatBytes(ev.loaded), total: formatBytes(total) }), ev.loaded, total);
+    };
+    xhr.upload.onload = () => setBatchProgress(t("batch.progress.server"), 0, 0);
+    xhr.onload = () => resolve(xhr);
+    xhr.onerror = () => reject(Object.assign(new Error(t("error.server", { status: xhr.status || 0 })), { translated: true }));
+    xhr.onabort = () => reject(Object.assign(new Error(t("batch.stopped")), { stopped: true }));
+    xhr.send(form);
+  });
+  if (response.status !== 200) {
+    let text = "";
+    try {
+      text = await response.response.text();
+    } catch (e) {
+      /* ignore */
+    }
+    throw Object.assign(new Error(t("error.server", { status: response.status })), { traceback: text, translated: true });
+  }
+  let totals = {};
+  let items = [];
+  try {
+    totals = JSON.parse(response.getResponseHeader("X-GnNote-Batch-Totals") || "{}");
+  } catch (e) {
+    totals = {};
+  }
+  try {
+    items = JSON.parse(response.getResponseHeader("X-GnNote-Batch-Items") || "[]");
+  } catch (e) {
+    items = [];
+  }
+  const notes = items.filter((i) => typeof i === "string"); // the header was cut short
+  items = items.filter((i) => i && typeof i === "object");
+  const blob = response.response;
+  await checkBlob([blob], blob, blob.size); // the response is kept in blob storage too
+  return {
+    name: responseFilename(response) || batchFilename(q.get("name"), options.target),
+    blob: blob,
+    size: blob.size,
+    savedToDisk: null,
+    result: {
+      source: q.get("name"),
+      target: options.target || null,
+      cancelled: false,
+      totals: totals,
+      items: items,
+      skipped: {},
+      notes: notes,
+    },
+    reads: null,
+  };
+}
+
+/** Ask where to save the ZIP (File System Access API); null when not wanted or not possible. */
+async function pickDiskTarget(sel, target) {
+  if (state.engine === "server" || el.batchDisk.hidden || !el.saveToDisk.checked) return null;
+  if (typeof window.showSaveFilePicker !== "function") return null;
+  const name = batchFilename(sel.kind === "zip" ? sel.file.name : sel.name, target);
+  const handle = await window.showSaveFilePicker({
+    suggestedName: name,
+    types: [{ description: "ZIP", accept: { "application/zip": [".zip"] } }],
+  });
+  return { handle: handle, name: handle.name || name, writable: await handle.createWritable() };
+}
+
+async function runBatchConversion() {
+  const sel = state.batch;
+  if (!sel || state.busy || !batchReady()) return;
+  const options = readOptions();
+  const includePdf = !!el.includePdf.checked;
+  let disk = null;
+  try {
+    // the picker needs the click's user activation: it is the first thing awaited
+    disk = await pickDiskTarget(sel, options.target);
+  } catch (e) {
+    if (e && e.name === "AbortError") return; // the user closed the picker
+    disk = null; // not allowed here: keep the ZIP in memory instead
+  }
+  state.busy = true;
+  hideError();
+  show(el.result, false);
+  show(el.batchResult, false);
+  updateConvertButton();
+  try {
+    const res = state.engine === "server"
+      ? await batchViaServer(sel, options, includePdf)
+      : await batchViaWorker(sel, options, includePdf, disk);
+    if (state.batch !== sel) return; // the selection was reset meanwhile
+    res.engine = state.engine;
+    res.file = res.blob ? new File([res.blob], res.name, { type: "application/zip" }) : null;
+    if (state.lastBatchUrl) URL.revokeObjectURL(state.lastBatchUrl);
+    state.lastBatchUrl = res.file ? URL.createObjectURL(res.file) : null;
+    state.lastBatch = res;
+    hideProgress();
+    renderBatchResult(res);
+    const r = res.result;
+    window.__gnnoteLastResult = {
+      mode: "batch",
+      name: res.name,
+      size: res.size,
+      totals: r.totals,
+      cancelled: !!r.cancelled,
+      items: (r.items || []).map((i) => ({
+        path: i.path,
+        status: i.status,
+        output: i.output,
+        format: i.format,
+        targetFormat: i.targetFormat,
+        code: i.code,
+        error: i.error,
+        warnings: Array.isArray(i.warnings) ? i.warnings.length : (i.warnings || 0),
+      })),
+      notes: r.notes || [],
+      savedToDisk: res.savedToDisk,
+      reads: res.reads,
+      summaryReads: (state.summary && state.summary.reads) || null,
+      engine: state.engine,
+    };
+    el.batchResult.scrollIntoView({ block: "nearest" });
+  } catch (e) {
+    hideProgress();
+    if (disk) {
+      try {
+        await disk.writable.abort();
+      } catch (e2) {
+        /* ignore */
+      }
+    }
+    if (e && e.stopped) {
+      window.__gnnoteLastResult = { error: t("batch.stopped"), code: "stopped" };
+      showError(t("batch.stopped"));
+    } else {
+      const err = batchError(e, sel);
+      window.__gnnoteLastResult = { error: err.message, code: err.code || "error" };
+      showError(err.message, err.traceback || "", err.help || "");
+    }
+  } finally {
+    state.run = null;
+    state.busy = false;
+    show(el.progressActions, false);
+    updateConvertButton();
+  }
+}
+
+el.cancel.addEventListener("click", () => {
+  const run = state.run;
+  if (!run) return;
+  if (run.kind === "server") {
+    run.xhr.abort();
+    return;
+  }
+  if (!run.stopping) {
+    // the worker finishes the note it is on, then closes the ZIP with what was done
+    run.stopping = true;
+    run.worker.postMessage({ type: "cancel", id: run.id });
+    el.cancel.textContent = t("batch.stopnow");
+    setBatchProgress(run.message || el.progressMessage.textContent, run.done, run.total, t("batch.cancelling"));
+    return;
+  }
+  // "Stop now": a long note cannot be interrupted inside Python, so the worker goes (and
+  // with it the half-written ZIP); the next conversion starts a new one.
+  dropWorker(Object.assign(new Error(t("batch.stopped")), { stopped: true }));
+  startWorker().catch((e) => {
+    state.engineError = e;
+  });
+});
+
+function countRow(label, value) {
+  const tr = document.createElement("tr");
+  const a = document.createElement("td");
+  const b = document.createElement("td");
+  a.textContent = label;
+  b.textContent = String(value);
+  tr.append(a, b);
+  return tr;
+}
+
+/** The translated reason of a failed item (the converter's English text is shown below it). */
+function itemReason(item, sel, engine) {
+  if (!item.code || !ITEM_CODES.includes(item.code)) return item.error || "";
+  if (item.code === "unreadable" && sel && sel.kind === "zip") return t("batch.code.unreadable.zip");
+  // the server has its own limit: "too large for the browser" would be wrong there
+  if (item.code === "too_large" && engine === "server") return t("batch.code.too_large.server");
+  return t("batch.code." + item.code);
+}
+
+function resultRow(item, sel, engine) {
+  const li = document.createElement("li");
+  li.className = "item status-" + item.status;
+  const head = document.createElement("span");
+  head.className = "item-path";
+  const badge = document.createElement("span");
+  badge.className = "badge";
+  badge.textContent = t("batch.status." + item.status);
+  head.append(badge, document.createTextNode(" " + item.path));
+  li.appendChild(head);
+  if (item.output && item.status !== "failed" && item.status !== "skipped") {
+    const meta = document.createElement("span");
+    meta.className = "item-meta";
+    meta.textContent = "→ " + item.output;
+    li.appendChild(meta);
+  }
+  if (item.status === "failed" || (item.status === "skipped" && item.code)) {
+    const why = document.createElement("span");
+    why.className = "item-reason";
+    why.textContent = itemReason(item, sel, engine);
+    li.appendChild(why);
+    if (item.error && item.code !== "cancelled") {
+      const detail = document.createElement("span");
+      detail.className = "item-detail";
+      detail.textContent = item.error;
+      li.appendChild(detail);
+    }
+  }
+  const warnings = Array.isArray(item.warnings) ? item.warnings : [];
+  const count = Array.isArray(item.warnings) ? warnings.length : (item.warnings || 0);
+  if (count > 0) {
+    if (warnings.length) {
+      const details = document.createElement("details");
+      details.className = "item-warnings";
+      const summary = document.createElement("summary");
+      summary.textContent = t("batch.warnings", { n: count });
+      const ul = document.createElement("ul");
+      for (const w of warnings) {
+        const wl = document.createElement("li");
+        wl.textContent = String(w);
+        ul.appendChild(wl);
+      }
+      details.append(summary, ul);
+      li.appendChild(details);
+    } else {
+      const span = document.createElement("span");
+      span.className = "item-meta";
+      span.textContent = t("batch.warnings", { n: count });
+      li.appendChild(span);
+    }
+  }
+  return li;
+}
+
+function renderBatchResult(res) {
+  const r = res.result;
+  const sel = state.batch;
+  show(el.batchResult, true);
+  el.batchResultHeading.textContent = r.cancelled ? t("batch.result.cancelled") : t("batch.result.done");
+  el.batchResultName.textContent = res.name;
+  show(el.batchDownload, !!res.file);
+  if (res.file) {
+    el.batchDownload.href = state.lastBatchUrl;
+    el.batchDownload.download = res.name;
+  }
+  el.batchSaved.textContent = res.savedToDisk ? t("batch.saved", { name: res.savedToDisk }) : "";
+  show(el.batchSaved, !!res.savedToDisk);
+
+  const totals = r.totals || {};
+  el.batchCounts.textContent = "";
+  const rows = [["converted", true], ["copied", false], ["failed", false], ["notProcessed", false], ["skippedFiles", false]];
+  for (const [key, always] of rows) {
+    if (always || totals[key] > 0) el.batchCounts.appendChild(countRow(t("batch.count." + key), totals[key] || 0));
+  }
+  el.batchCounts.appendChild(countRow(t("stats.size"), formatBytes(res.size)));
+
+  const items = r.items || [];
+  const failed = items.filter((i) => i.status === "failed");
+  renderItems(el.batchFailed, failed, (i) => resultRow(i, sel, res.engine), t("batch.result.more", { n: Math.max(0, failed.length - LIST_LIMIT) }));
+  show(el.batchFailedBox, failed.length > 0);
+  el.batchResultNotes.textContent = "";
+  for (const note of r.notes || []) {
+    const li = document.createElement("li");
+    li.textContent = note;
+    el.batchResultNotes.appendChild(li);
+  }
+  show(el.batchResultNotes, (r.notes || []).length > 0);
+  renderItems(el.batchAllItems, items, (i) => resultRow(i, sel, res.engine), t("batch.result.more", { n: Math.max(0, items.length - LIST_LIMIT) }));
+  el.batchAllSummary.textContent = t("batch.result.all", { n: items.length });
+  show(el.batchAll, items.length > 0);
+  const anyWarnings = items.some((i) => (Array.isArray(i.warnings) ? i.warnings.length : i.warnings) > 0);
+  show(el.batchWarningsLang, (anyWarnings || failed.length > 0) && currentLang() !== "en");
+
+  let canShare = false;
+  try {
+    canShare = !!(res.file && navigator.canShare && navigator.share && navigator.canShare({ files: [res.file] }));
+  } catch (e) {
+    canShare = false;
+  }
+  // a hosted viewer saves the .zip under its own name, so it needs no hint
+  show(el.batchShare, canShare && !state.downloads);
+}
+
+el.batchShare.addEventListener("click", async () => {
+  const res = state.lastBatch;
+  if (!res || !res.file) return;
+  try {
+    await navigator.share({ files: [res.file], title: res.name });
+  } catch (e) {
+    if (e && e.name === "AbortError") return;
+    showError(t("result.share.failed", { error: e && e.message ? e.message : String(e) }));
+  }
+});
+
+el.batchDownload.addEventListener("click", async (event) => {
+  const res = state.lastBatch;
+  if (!state.downloads || !res || !res.blob) return; // plain link: the browser downloads the Blob URL
+  event.preventDefault();
+  try {
+    await state.downloads.save({ filename: hostedFileName(res.name), data: res.blob });
+  } catch (e) {
+    const code = e && e.code ? String(e.code) : "";
+    if (code === "declined" || code === "rate_limited") return;
+    showError(t("result.hosted.failed", { error: e && e.message ? e.message : String(e) }));
+  }
+});
+
+// ---------- result of one note ----------
 
 function renderResult(res) {
   show(el.result, true);
@@ -670,6 +1911,7 @@ const hostedDownloads = (window.claude && typeof window.claude.use === "function
 hostedDownloads.then((dl) => {
   state.downloads = dl || null;
   if (state.downloads && state.last) renderHostedHint(state.last);
+  if (state.downloads && state.lastBatch) renderBatchResult(state.lastBatch);
 });
 
 function renderHostedHint(res) {
@@ -696,7 +1938,11 @@ el.download.addEventListener("click", async (event) => {
 });
 
 async function runConversion() {
-  if (!state.file || state.busy) return;
+  if (state.batch) {
+    runBatchConversion();
+    return;
+  }
+  if (!state.file || state.busy || state.classifying) return;
   state.busy = true;
   hideError();
   show(el.result, false);
@@ -715,6 +1961,7 @@ async function runConversion() {
     hideProgress();
     renderResult(res);
     window.__gnnoteLastResult = {
+      mode: "single",
       name: res.name,
       size: res.blob.size,
       stats: res.stats,
@@ -726,7 +1973,7 @@ async function runConversion() {
     el.result.scrollIntoView({ block: "nearest" });
   } catch (e) {
     hideProgress();
-    window.__gnnoteLastResult = { error: e && e.message ? e.message : String(e) };
+    window.__gnnoteLastResult = { error: e && e.message ? e.message : String(e), code: (e && e.code) || "error" };
     showError(e && e.message ? e.message : String(e), e && e.traceback ? e.traceback : "", e && e.help ? e.help : "");
   } finally {
     state.busy = false;
@@ -761,10 +2008,12 @@ function loadVersion() {
 
 applyLanguage(initialLang());
 el.lang.value = currentLang();
+show(el.chooseFolder, FOLDER_PICKER);
+show(el.ipadHint, IS_IOS);
 setEngineStatus();
 renderSupported();
 populateTargets(null);
 updateDirection();
 updateConvertButton();
 loadVersion();
-detectEngine();
+state.engineDetected = detectEngine();

@@ -214,3 +214,50 @@ jobs:
           NODE_PATH=$(npm root -g) node tests/e2e/run.js --dist dist --lang uk \
             --input tests/e2e/out/input.pdf --expect-ext .note --out tests/e2e/out/from-pdf.note
           python -m gnnote info tests/e2e/out/from-pdf.note
+
+      # A ZIP of notes in folders (with macOS litter and an 8 MB file that is not a note) takes
+      # the batch flow; --max-read fails the run if the worker ever read more than one note's
+      # worth of the archive at once, and check_batch.py reads every note of the output back.
+      - name: ZIP of notes in folders -> one ZIP of Notability notes in the browser
+        run: |
+          python - <<'EOF'
+          import os, zipfile
+          from pathlib import Path
+          root = Path("tests/.samples/e2e")
+          with zipfile.ZipFile(root / "Notes.zip", "w", zipfile.ZIP_DEFLATED) as zf:
+              zf.write(root / "input.goodnotes", "Notes/Biology/Lecture 1.goodnotes")
+              zf.write(root / "input.note", "Notes/Maths/Algebra.note")
+              zf.write(root / "input.goodnotes", "Notes/Maths/Geometry.goodnotes")
+              zf.writestr("Notes/readme.txt", "my notes")
+              zf.writestr("__MACOSX/Notes/._readme.txt", b"\0" * 16)
+              info = zipfile.ZipInfo("Notes/Videos/lecture.mp4", (2026, 1, 1, 0, 0, 0))
+              info.compress_type = zipfile.ZIP_STORED
+              zf.writestr(info, os.urandom(8 * 1024 * 1024))
+          EOF
+          # the summary and the batch together read the notes and the archive's directory, not
+          # the 8 MB video
+          TOTAL=$(python -c "import os; print(2 * os.path.getsize('tests/.samples/e2e/input.goodnotes') + os.path.getsize('tests/.samples/e2e/input.note') + 2000000)")
+          NODE_PATH=$(npm root -g) node tests/e2e/run.js --dist dist --input tests/.samples/e2e/Notes.zip \
+            --expect batch --to notability --max-read 6000000 --max-total-read "$TOTAL" --expect-items 3 \
+            --expect-member "Notes/Biology/Lecture 1.note" --out "tests/e2e/out/Notes (Notability).zip"
+          python tests/e2e/check_batch.py "tests/e2e/out/Notes (Notability).zip" --format notability --expect-notes 3
+          # a ZIP the browser could not keep (a private window's blob storage is full) is an error,
+          # not a download link that fails later
+          NODE_PATH=$(npm root -g) node tests/e2e/run.js --dist dist --input tests/.samples/e2e/Notes.zip \
+            --to notability --break-blobs --expect-error output
+      # Windows' "Compressed (zipped) folder" stores names in the system's DOS code page (852
+      # on a Slovak Windows) without saying so; "Ľubica" reads as "òubica" in cp437 too, and
+      # the page's language (Slovak) settles it.
+      - name: ZIP with names in code page 852 in the Slovak page
+        run: |
+          python - <<'EOF'
+          from pathlib import Path
+          from tests.rawzip_builder import raw_zip
+          root = Path("tests/.samples/e2e")
+          note = (root / "input.goodnotes").read_bytes()
+          members = [("Ľubica.goodnotes".encode("cp852"), note), (b"Notes/plain.goodnotes", note)]
+          (root / "Explorer.zip").write_bytes(raw_zip(members))
+          EOF
+          NODE_PATH=$(npm root -g) node tests/e2e/run.js --dist dist --lang sk --input tests/.samples/e2e/Explorer.zip \
+            --expect batch --to notability --expect-items 2 --expect-member "Ľubica.note" \
+            --out "tests/e2e/out/Explorer (Notability).zip"
